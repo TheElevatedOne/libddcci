@@ -6,15 +6,19 @@
 #include <linux/i2c.h>
 #include <linux/i2c-dev.h>
 
+#define DDCCI_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
 #define DDCCI_HOST_ADDR      0x51u  /* virtual host address in the write payload */
 #define DDCCI_HOST_XOR       0x50u  /* reply checksum seed (host address, R/W cleared) */
 #define DDCCI_DISP_WRITE     0x6Eu  /* 0x37 << 1, included in both checksums */
 #define DDCCI_DISP_READ      0x6Fu
 #define DDCCI_LENGTH_FLAG    0x80u
+#define DDCCI_LENGTH_MASK    0x7Fu
 
 #define DDCCI_CMD_GETVCP     0x01u
 #define DDCCI_CMD_GETVCP_REP 0x02u
 #define DDCCI_CMD_SETVCP     0x03u
+#define DDCCI_CMD_SAVE       DDCCI_CMD_SAVE_SETTINGS
 #define DDCCI_CMD_CAPS       0xF3u
 #define DDCCI_CMD_CAPS_REP   0xE3u
 
@@ -31,22 +35,34 @@
 #define DDCCI_GET_BUDGET_MS   80u
 #define DDCCI_CAPS_BUDGET_MS  110u
 #define DDCCI_NULL_STEP_MS    10u
+#define DDCCI_REPLY_GAP_MS    40u   /* write-to-next-command after a reply */
 #define DDCCI_SET_GAP_MS      50u
 #define DDCCI_SAVE_GAP_MS     200u
 #define DDCCI_EDID_GAP_MS     20u
 #define DDCCI_RETRY_MAX       3
 #define DDCCI_READ_SPIN_MAX   8
 
+/* Sleep scale, in hundredths. */
+#define DDCCI_SCALE_DEFAULT   100u
+#define DDCCI_SCALE_MIN       10u
+#define DDCCI_SCALE_MAX       800u
+
+#define DDCCI_PACKET_MAX      8u    /* largest host-to-display frame we build */
 #define DDCCI_READ_GET        16u   /* Get VCP reply is 11 bytes */
 #define DDCCI_READ_CAPS       80u   /* typical fragment is ~38; 80 covers the rest */
-#define DDCCI_READ_MAX        132u
-#define DDCCI_FRAME_MAX       DDCCI_READ_MAX
+#define DDCCI_READ_MAX        132u  /* 2 header + 127 data + checksum, rounded up */
 #define DDCCI_EDID_CHUNK      16u   /* safe on DP-AUX and SMBus-style adapters */
+#define DDCCI_EDID_CHUNK_MIN  8u
 
-#define DDCCI_KIND_GET        0
-#define DDCCI_KIND_CAPS       1
-#define DDCCI_KIND_SET        2
-#define DDCCI_KIND_SAVE       3
+#define DDCCI_CAPS_MAX        4096u /* longest capabilities string kept */
+#define DDCCI_CAPS_FRAGS_MAX  512u  /* hard stop for a panel that never ends */
+
+typedef enum ddcci_kind {
+    DDCCI_KIND_GET,
+    DDCCI_KIND_CAPS,
+    DDCCI_KIND_SET,
+    DDCCI_KIND_SAVE,
+} ddcci_kind;
 
 struct ddcci_display {
     int  fd;
@@ -71,7 +87,7 @@ struct ddcci_display {
     bool contrast_fresh;
     ddcci_info info;
 
-    unsigned scale_num;    /* 100 = 1.00x */
+    unsigned scale_num;    /* DDCCI_SCALE_DEFAULT = 1.00x */
     unsigned get_wait_ms;  /* unscaled adaptive write-to-read delay */
     unsigned caps_wait_ms;
     unsigned get_streak;
@@ -81,8 +97,30 @@ struct ddcci_display {
     unsigned edid_chunk;   /* 0 = default; remembered after a short-read fallback */
 };
 
+/* ---------- small helpers (ddcci_parse.c) ---------- */
+
 void ddcci_sleep_ms(unsigned ms);
 long long ddcci_mono_ms(void);
+
+/* Bounded copy. Always NUL-terminates when n > 0. Returns false if src was
+ * truncated. A NULL src copies "". */
+bool ddcci_strlcpy(char *dst, const char *src, size_t n);
+
+/* Decimal digits at s, no sign, no whitespace. Fails on overflow above max
+ * or when s does not start with a digit. *end, if given, is set past the
+ * last digit on success. */
+bool ddcci_parse_uint(const char *s, unsigned long max, unsigned long *out,
+                      const char **end);
+
+bool ddcci_ascii_icontains(const char *hay, const char *needle);
+
+/* Clamp a user-supplied multiplier to hundredths. Returns false (and leaves
+ * *num alone) for NaN, infinities, and values <= 0. */
+bool ddcci_scale_from_double(double x, unsigned *num);
+unsigned ddcci_default_scale_num(void);
+unsigned ddcci_scale_ms(const struct ddcci_display *d, unsigned base_ms);
+
+/* ---------- framing ---------- */
 
 uint8_t ddcci_xor(uint8_t init, const uint8_t *p, size_t n);
 uint8_t ddcci_write_checksum(const uint8_t *payload, size_t n);
@@ -92,9 +130,12 @@ bool    ddcci_read_checksum_ok(const uint8_t *frame, size_t n);
  * *is_null is the DDC null message (slave not ready yet). */
 bool ddcci_frame_split(const uint8_t *buf, size_t n, size_t *flen, bool *is_null);
 
-size_t ddcci_pack_getvcp(uint8_t opcode, uint8_t out[8]);
-size_t ddcci_pack_setvcp(uint8_t opcode, uint16_t value, uint8_t out[8]);
-size_t ddcci_pack_caps(uint16_t offset, uint8_t out[8]);
+/* Each writes one host-to-display frame and returns its length. */
+size_t ddcci_pack_getvcp(uint8_t opcode, uint8_t out[static DDCCI_PACKET_MAX]);
+size_t ddcci_pack_setvcp(uint8_t opcode, uint16_t value,
+                         uint8_t out[static DDCCI_PACKET_MAX]);
+size_t ddcci_pack_caps(uint16_t offset, uint8_t out[static DDCCI_PACKET_MAX]);
+size_t ddcci_pack_save(uint8_t out[static DDCCI_PACKET_MAX]);
 
 ddcci_status_t ddcci_unpack_getvcp(const uint8_t *frame, size_t n,
                                    uint8_t opcode, ddcci_feature *out);
@@ -105,24 +146,46 @@ ddcci_status_t ddcci_unpack_caps_any(const uint8_t *frame, size_t n,
                                      const uint8_t **data, size_t *dlen,
                                      uint16_t *got_off);
 
+/* ---------- capabilities assembly ---------- */
+
 /* Append a capabilities fragment, stopping at the first NUL.
- * *done is set when that NUL was present. */
+ * *done is set when that NUL was present, or when the string reached
+ * DDCCI_CAPS_MAX (the excess is dropped). */
 ddcci_status_t ddcci_caps_append(char **buf, size_t *len, size_t *cap,
                                  const uint8_t *data, size_t dlen, bool *done);
+
+/* Reassembles a capabilities string from Capabilities Reply fragments.
+ * Request a fragment at .offset, hand the reply to ddcci_caps_feed(), and
+ * repeat until *done. The buffer belongs to the assembler until taken. */
+typedef struct ddcci_caps_asm {
+    char *buf;
+    size_t len;
+    size_t cap;
+    unsigned offset;        /* next offset to request */
+    unsigned fragments;
+    bool retried_offset;    /* one re-request after an offset mismatch */
+} ddcci_caps_asm;
+
+void ddcci_caps_asm_init(ddcci_caps_asm *a);
+void ddcci_caps_asm_free(ddcci_caps_asm *a);
+ddcci_status_t ddcci_caps_feed(ddcci_caps_asm *a, uint16_t got_off,
+                               const uint8_t *data, size_t dlen, bool *done);
+
+/* ---------- info helpers ---------- */
 
 void ddcci_info_reset(ddcci_info *info);
 void ddcci_feature_clear(ddcci_feature *f);
 void ddcci_add_vcp(ddcci_info *info, uint8_t opcode);
 
-bool ddcci_ascii_icontains(const char *hay, const char *needle);
-unsigned ddcci_default_scale_num(void);
-unsigned ddcci_scale_ms(const struct ddcci_display *d, unsigned base_ms);
+/* ---------- I2C (ddcci_i2c.c) ---------- */
 
 int ddcci_i2c_open(const char *path, int *err_out);
 ddcci_status_t ddcci_transact(struct ddcci_display *d, const uint8_t *w, size_t wn,
                               uint8_t *r, size_t rcap, size_t read_n, size_t *rgot,
-                              int kind);
+                              ddcci_kind kind);
 ddcci_status_t ddcci_read_edid_i2c(struct ddcci_display *d, ddcci_edid *out);
+
+/* ---------- sysfs (ddcci_enum.c) ---------- */
 
 int  ddcci_bus_from_devnode(const char *path);
 void ddcci_note_identity(struct ddcci_display *d);
@@ -144,6 +207,8 @@ void ddcci_order_connector_buses(const char *connector,
                                  int ddc_bus, const char *ddc_name,
                                  int child_bus, const char *child_name,
                                  int *primary, int *secondary);
+
+/* ---------- display (ddcci.c) ---------- */
 
 ddcci_status_t ddcci_get_vcp_raw(struct ddcci_display *d, uint8_t opcode,
                                  ddcci_feature *out);

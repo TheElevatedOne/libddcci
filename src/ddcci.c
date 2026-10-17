@@ -15,6 +15,13 @@ static const uint8_t BRI_OPS[] = {
 };
 static const uint8_t CON_OPS[] = { DDCCI_VCP_CONTRAST };
 
+static bool ddc_known_absent(const ddcci_display *d)
+{
+    return d->ddc_checked && !d->ddc_ok;
+}
+
+/* ---------- open / close ---------- */
+
 static ddcci_display *display_new(void)
 {
     ddcci_display *d = calloc(1, sizeof(*d));
@@ -34,13 +41,14 @@ static ddcci_status_t display_open_path(ddcci_display *d, const char *path)
 {
     int err = 0;
 
+    if (!ddcci_strlcpy(d->path, path, sizeof(d->path)))
+        return DDCCI_ERR_INVALID_ARG;
     d->fd = ddcci_i2c_open(path, &err);
     if (d->fd < 0) {
-        if (err == ENOENT || err == ENXIO || err == ENODEV)
+        if (err == ENOENT || err == ENXIO || err == ENODEV || err == ENOTTY)
             return DDCCI_ERR_NO_DEVICE;
         return DDCCI_ERR_IO;
     }
-    snprintf(d->path, sizeof(d->path), "%s", path);
     d->bus = ddcci_bus_from_devnode(path);
     ddcci_note_identity(d);
     return DDCCI_OK;
@@ -71,7 +79,7 @@ ddcci_status_t ddcci_open_path(const char *dev_path, ddcci_display **out)
     ddcci_display *d;
     ddcci_status_t st;
 
-    if (!dev_path || !out)
+    if (!dev_path || !dev_path[0] || !out)
         return DDCCI_ERR_INVALID_ARG;
 
     d = display_new();
@@ -79,7 +87,7 @@ ddcci_status_t ddcci_open_path(const char *dev_path, ddcci_display **out)
         return DDCCI_ERR_NOMEM;
     st = display_open_path(d, dev_path);
     if (st != DDCCI_OK) {
-        free(d);
+        ddcci_close(d);
         return st;
     }
     *out = d;
@@ -88,23 +96,24 @@ ddcci_status_t ddcci_open_path(const char *dev_path, ddcci_display **out)
 
 ddcci_status_t ddcci_open_connector(const char *drm_connector, ddcci_display **out)
 {
-    char short_name[64];
-    int bus;
+    char short_name[64] = "";
+    ddcci_display *d = NULL;
     ddcci_status_t st;
+    int bus;
 
-    if (!drm_connector || !out)
+    if (!drm_connector || !drm_connector[0] || !out)
         return DDCCI_ERR_INVALID_ARG;
 
-    short_name[0] = '\0';
     bus = ddcci_bus_from_connector(drm_connector, short_name, sizeof(short_name));
     if (bus < 0)
         return DDCCI_ERR_NO_DEVICE;
 
-    st = ddcci_open(bus, out);
+    st = ddcci_open(bus, &d);
     if (st != DDCCI_OK)
         return st;
     if (short_name[0])
-        snprintf((*out)->connector, sizeof((*out)->connector), "%s", short_name);
+        ddcci_strlcpy(d->connector, short_name, sizeof(d->connector));
+    *out = d;
     return DDCCI_OK;
 }
 
@@ -120,38 +129,34 @@ void ddcci_close(ddcci_display *d)
 
 void ddcci_set_sleep_scale(ddcci_display *d, double scale)
 {
-    if (!d)
-        return;
-    if (scale < 0.1)
-        scale = 0.1;
-    if (scale > 8.0)
-        scale = 8.0;
-    d->scale_num = (unsigned)(scale * 100.0 + 0.5);
-    if (d->scale_num == 0)
-        d->scale_num = 1;
+    if (d)
+        (void)ddcci_scale_from_double(scale, &d->scale_num);
 }
+
+/* ---------- Get VCP ---------- */
 
 ddcci_status_t ddcci_get_vcp_raw(ddcci_display *d, uint8_t opcode, ddcci_feature *out)
 {
-    uint8_t w[8];
+    uint8_t w[DDCCI_PACKET_MAX];
     uint8_t r[DDCCI_READ_MAX];
     size_t wn, got = 0;
     ddcci_status_t st;
 
     if (!d || d->fd < 0 || !out)
         return DDCCI_ERR_INVALID_ARG;
-    if (d->ddc_checked && !d->ddc_ok)
+    if (ddc_known_absent(d))
         return DDCCI_ERR_NO_DDC;
 
     wn = ddcci_pack_getvcp(opcode, w);
-    if (wn == 0)
-        return DDCCI_ERR_INVALID_ARG;
     st = ddcci_transact(d, w, wn, r, sizeof(r), DDCCI_READ_GET, &got, DDCCI_KIND_GET);
     if (st != DDCCI_OK)
         return st;
     return ddcci_unpack_getvcp(r, got, opcode, out);
 }
 
+/* Try each candidate opcode until one answers. *known is set once the
+ * answer is definitive (found, every candidate unsupported, or no DDC);
+ * a timeout leaves it alone so a later call can retry. */
 static ddcci_status_t probe_ops(ddcci_display *d, ddcci_feature *slot,
                                 const uint8_t *ops, size_t nops, bool *known)
 {
@@ -171,13 +176,11 @@ static ddcci_status_t probe_ops(ddcci_display *d, ddcci_feature *slot,
             slot->from_caps = from_caps;
             slot->from_probe = true;
             slot->present = true;
-            if (known)
-                *known = true;
+            *known = true;
             return DDCCI_OK;
         }
         if (st == DDCCI_ERR_NO_DDC || st == DDCCI_ERR_NO_DEVICE) {
-            if (known)
-                *known = true;
+            *known = true;
             return DDCCI_ERR_NO_DDC;
         }
         if (st == DDCCI_ERR_UNSUPPORTED) {
@@ -192,35 +195,26 @@ static ddcci_status_t probe_ops(ddcci_display *d, ddcci_feature *slot,
         return st;
     }
 
-    if (known)
-        *known = true;
+    *known = true;
     return slot->present ? DDCCI_OK : DDCCI_ERR_UNSUPPORTED;
 }
 
-static void preserve_mccs(ddcci_display *d, uint8_t maj, uint8_t min)
+/* ---------- capabilities ---------- */
+
+static bool caps_error_is_transient(ddcci_status_t st)
 {
-    if (d->info.mccs_major == 0 && maj != 0) {
-        d->info.mccs_major = maj;
-        d->info.mccs_minor = min;
-    }
+    return st == DDCCI_ERR_TIMEOUT || st == DDCCI_ERR_BUSY ||
+           st == DDCCI_ERR_IO || st == DDCCI_ERR_CHECKSUM;
 }
 
 static ddcci_status_t load_caps(ddcci_display *d)
 {
-    char *buf = NULL;
-    size_t cap = 0, len = 0;
-    unsigned offset = 0;
-    int fragments = 0;
-    int mismatch_left = 1;
-    uint8_t prev[DDCCI_READ_MAX];
-    size_t prev_len = 0;
-    unsigned prev_off = 0xFFFFFFFFu;
+    ddcci_caps_asm a;
+    bool done = false;
 
-    if (!d)
-        return DDCCI_ERR_INVALID_ARG;
     if (d->caps_loaded && !d->caps_retryable)
         return d->caps ? DDCCI_OK : DDCCI_ERR_UNSUPPORTED;
-    if (d->ddc_checked && !d->ddc_ok)
+    if (ddc_known_absent(d))
         return DDCCI_ERR_NO_DDC;
 
     free(d->caps);
@@ -229,96 +223,52 @@ static ddcci_status_t load_caps(ddcci_display *d)
     d->caps_loaded = false;
     d->caps_retryable = false;
 
-    while (offset < 4096u && fragments < 64) {
-        uint8_t w[8];
+    ddcci_caps_asm_init(&a);
+    while (!done) {
+        uint8_t w[DDCCI_PACKET_MAX];
         uint8_t r[DDCCI_READ_MAX];
         const uint8_t *data = NULL;
-        size_t dlen = 0, got = 0, wn, step, i;
+        size_t wn, dlen = 0, got = 0;
         uint16_t got_off = 0;
-        bool done = false;
         ddcci_status_t st;
 
-        wn = ddcci_pack_caps((uint16_t)offset, w);
+        wn = ddcci_pack_caps((uint16_t)a.offset, w);
         st = ddcci_transact(d, w, wn, r, sizeof(r), DDCCI_READ_CAPS, &got,
                             DDCCI_KIND_CAPS);
+        if (st == DDCCI_OK)
+            st = ddcci_unpack_caps_any(r, got, &data, &dlen, &got_off);
         if (st != DDCCI_OK) {
-            if (len > 0)
-                break;
-            free(buf);
-            if (st == DDCCI_ERR_TIMEOUT || st == DDCCI_ERR_BUSY ||
-                st == DDCCI_ERR_IO || st == DDCCI_ERR_CHECKSUM) {
+            /* A transient failure, even mid-string, is not cached: a
+             * truncated string would hide VCP codes for the handle's life. */
+            if (caps_error_is_transient(st)) {
+                ddcci_caps_asm_free(&a);
                 d->caps_retryable = true;
                 return st;
             }
+            /* Some panels NACK or send a non-capabilities frame past the
+             * end instead of an empty fragment. */
+            if (a.len > 0)
+                break;
+            ddcci_caps_asm_free(&a);
             d->caps_loaded = true;
+            return st == DDCCI_ERR_PARSE ? DDCCI_ERR_UNSUPPORTED : st;
+        }
+
+        st = ddcci_caps_feed(&a, got_off, data, dlen, &done);
+        if (st != DDCCI_OK) {
+            ddcci_caps_asm_free(&a);
             return st;
         }
-
-        st = ddcci_unpack_caps_any(r, got, &data, &dlen, &got_off);
-        if (st != DDCCI_OK) {
-            if (len > 0)
-                break;
-            free(buf);
-            if (st == DDCCI_ERR_TIMEOUT) {
-                d->caps_retryable = true;
-                return st;
-            }
-            d->caps_loaded = true;
-            return DDCCI_ERR_UNSUPPORTED;
-        }
-
-        if (dlen == 0)
-            break;
-
-        /* Panel ignored the offset and replayed the start of the string. */
-        if (got_off == 0 && offset != 0)
-            break;
-
-        if (got_off != offset) {
-            if (mismatch_left > 0) {
-                mismatch_left--;
-                continue;
-            }
-        } else {
-            mismatch_left = 1;
-        }
-
-        if (prev_len == dlen && got_off == prev_off &&
-            memcmp(prev, data, dlen) == 0)
-            break;
-        prev_off = got_off;
-        prev_len = dlen < sizeof(prev) ? dlen : sizeof(prev);
-        memcpy(prev, data, prev_len);
-
-        step = dlen;
-        for (i = 0; i < dlen; i++) {
-            if (data[i] == 0) {
-                step = i + 1;
-                break;
-            }
-        }
-
-        st = ddcci_caps_append(&buf, &len, &cap, data, dlen, &done);
-        if (st != DDCCI_OK) {
-            free(buf);
-            return st;
-        }
-        if (offset + step >= 4096u || step == 0)
-            break;
-        offset += (unsigned)step;
-        fragments++;
-        if (done)
-            break;
     }
 
     d->caps_loaded = true;
-    d->caps_retryable = false;
-    if (!buf || len == 0) {
-        free(buf);
+    if (a.len == 0) {
+        ddcci_caps_asm_free(&a);
         return DDCCI_ERR_UNSUPPORTED;
     }
-    d->caps = buf;
-    d->caps_len = len;
+    /* Ownership of a.buf moves to the handle. */
+    d->caps = a.buf;
+    d->caps_len = a.len;
     return DDCCI_OK;
 }
 
@@ -333,9 +283,15 @@ static ddcci_status_t note_caps(ddcci_display *d)
     maj = d->info.mccs_major;
     min = d->info.mccs_minor;
     st = ddcci_parse_capabilities(d->caps, &d->info);
-    preserve_mccs(d, maj, min);
+    /* Keep a version from VCP 0xDF if the string does not carry one. */
+    if (d->info.mccs_major == 0 && maj != 0) {
+        d->info.mccs_major = maj;
+        d->info.mccs_minor = min;
+    }
     return st;
 }
+
+/* ---------- snapshot ---------- */
 
 static ddcci_status_t refresh_slot(ddcci_display *d, ddcci_feature *slot, bool *fresh)
 {
@@ -372,20 +328,27 @@ static void read_version_if_needed(ddcci_display *d)
 static void fill_identity(ddcci_display *d)
 {
     d->info.bus = d->bus;
-    snprintf(d->info.path, sizeof(d->info.path), "%s", d->path);
-    snprintf(d->info.connector, sizeof(d->info.connector), "%s", d->connector);
-    snprintf(d->info.adapter_name, sizeof(d->info.adapter_name), "%s", d->adapter_name);
+    ddcci_strlcpy(d->info.path, d->path, sizeof(d->info.path));
+    ddcci_strlcpy(d->info.connector, d->connector, sizeof(d->info.connector));
+    ddcci_strlcpy(d->info.adapter_name, d->adapter_name, sizeof(d->info.adapter_name));
     d->info.accessible = d->fd >= 0;
 }
 
-static ddcci_status_t ensure_edid(ddcci_display *d)
+static void ensure_edid(ddcci_display *d)
 {
     if (d->edid_loaded || d->fd < 0)
-        return DDCCI_OK;
+        return;
+    /* EDID is informational here; a panel without it still gets a snapshot. */
     if (ddcci_read_edid_i2c(d, &d->info.edid) == DDCCI_OK) {
         d->info.edid_ok = true;
         d->edid_loaded = true;
     }
+}
+
+static ddcci_status_t finish_without_ddc(ddcci_display *d)
+{
+    d->info.ddc_supported = false;
+    d->info_loaded = true;
     return DDCCI_OK;
 }
 
@@ -397,60 +360,44 @@ static ddcci_status_t load_info(ddcci_display *d)
         return DDCCI_OK;
 
     fill_identity(d);
-    (void)ensure_edid(d);
+    ensure_edid(d);
 
     if (!d->brightness_known) {
-        st = probe_ops(d, &d->info.brightness, BRI_OPS, sizeof(BRI_OPS),
+        st = probe_ops(d, &d->info.brightness, BRI_OPS, DDCCI_ARRAY_SIZE(BRI_OPS),
                        &d->brightness_known);
         if (st == DDCCI_ERR_NO_DDC) {
-            d->info.ddc_supported = false;
             d->brightness_fresh = true;
-            d->info_loaded = true;
-            return DDCCI_OK;
+            return finish_without_ddc(d);
         }
         if (st != DDCCI_OK && st != DDCCI_ERR_UNSUPPORTED)
             return st;
         d->brightness_fresh = true;
     } else if (!d->brightness_fresh) {
         st = refresh_slot(d, &d->info.brightness, &d->brightness_fresh);
-        if (st == DDCCI_ERR_NO_DDC) {
-            d->info.ddc_supported = false;
-            d->info_loaded = true;
-            return DDCCI_OK;
-        }
+        if (st == DDCCI_ERR_NO_DDC)
+            return finish_without_ddc(d);
         if (st != DDCCI_OK && st != DDCCI_ERR_UNSUPPORTED)
             return st;
     }
 
-    if (d->ddc_checked && !d->ddc_ok) {
-        d->info.ddc_supported = false;
-        d->info_loaded = true;
-        return DDCCI_OK;
-    }
-    if (!d->ddc_ok) {
-        /* Brightness was unsupported-or-ok only if ddc_ok was set by transact.
-         * If we somehow got here without a frame, don't claim support. */
-        d->info.ddc_supported = false;
-        d->info_loaded = true;
-        return DDCCI_OK;
-    }
+    /* Only a frame that actually arrived proves DDC/CI. */
+    if (!d->ddc_ok)
+        return finish_without_ddc(d);
 
     d->info.ddc_supported = true;
 
+    /* A missing or slow capabilities string does not fail the snapshot. */
     st = note_caps(d);
     if (st == DDCCI_ERR_NOMEM)
         return st;
-    /* A missing or slow capabilities string does not fail the snapshot. */
 
     if (!d->contrast_known) {
-        st = probe_ops(d, &d->info.contrast, CON_OPS, sizeof(CON_OPS),
+        st = probe_ops(d, &d->info.contrast, CON_OPS, DDCCI_ARRAY_SIZE(CON_OPS),
                        &d->contrast_known);
         if (st == DDCCI_OK || st == DDCCI_ERR_UNSUPPORTED)
             d->contrast_fresh = true;
         else if (st == DDCCI_ERR_NO_DDC)
             d->info.ddc_supported = false;
-        else
-            d->contrast_known = false; /* transient: allow a later retry */
     } else if (!d->contrast_fresh) {
         (void)refresh_slot(d, &d->info.contrast, &d->contrast_fresh);
     }
@@ -496,6 +443,8 @@ bool ddcci_has_ddc(ddcci_display *d)
     return st == DDCCI_OK || st == DDCCI_ERR_UNSUPPORTED;
 }
 
+/* ---------- brightness / contrast ---------- */
+
 static ddcci_status_t resolve_feature(ddcci_display *d, ddcci_feature *slot,
                                       bool *known, bool *fresh,
                                       const uint8_t *ops, size_t nops,
@@ -504,7 +453,7 @@ static ddcci_status_t resolve_feature(ddcci_display *d, ddcci_feature *slot,
     ddcci_status_t st;
 
     if (*known) {
-        if (d->ddc_checked && !d->ddc_ok)
+        if (ddc_known_absent(d))
             return DDCCI_ERR_NO_DDC;
         if (slot->from_probe && slot->opcode != 0) {
             st = refresh_slot(d, slot, fresh);
@@ -512,9 +461,7 @@ static ddcci_status_t resolve_feature(ddcci_display *d, ddcci_feature *slot,
                 return st;
         }
         *out = *slot;
-        if (!slot->present)
-            return DDCCI_ERR_UNSUPPORTED;
-        return DDCCI_OK;
+        return slot->present ? DDCCI_OK : DDCCI_ERR_UNSUPPORTED;
     }
 
     st = probe_ops(d, slot, ops, nops, known);
@@ -530,20 +477,16 @@ static ddcci_status_t resolve_feature(ddcci_display *d, ddcci_feature *slot,
         ddcci_feature_clear(out);
         return DDCCI_ERR_NO_DDC;
     }
-    if (st != DDCCI_ERR_UNSUPPORTED) {
-        *known = false;
+    if (st != DDCCI_ERR_UNSUPPORTED)
         return st;
-    }
 
     /* Every candidate said unsupported. Capabilities are the last resort
      * and the only reason this path reads more than a few transactions. */
     if (!slot->present) {
         ddcci_status_t caps = note_caps(d);
 
-        if (caps == DDCCI_ERR_NOMEM)
+        if (caps == DDCCI_ERR_NOMEM || caps == DDCCI_ERR_NO_DDC)
             return caps;
-        if (caps == DDCCI_ERR_NO_DDC)
-            return DDCCI_ERR_NO_DDC;
     }
 
     *fresh = true;
@@ -558,7 +501,8 @@ ddcci_status_t ddcci_find_brightness(ddcci_display *d, ddcci_feature *out)
     if (!d || !out)
         return DDCCI_ERR_INVALID_ARG;
     return resolve_feature(d, &d->info.brightness, &d->brightness_known,
-                           &d->brightness_fresh, BRI_OPS, sizeof(BRI_OPS), out);
+                           &d->brightness_fresh, BRI_OPS, DDCCI_ARRAY_SIZE(BRI_OPS),
+                           out);
 }
 
 ddcci_status_t ddcci_find_contrast(ddcci_display *d, ddcci_feature *out)
@@ -566,7 +510,18 @@ ddcci_status_t ddcci_find_contrast(ddcci_display *d, ddcci_feature *out)
     if (!d || !out)
         return DDCCI_ERR_INVALID_ARG;
     return resolve_feature(d, &d->info.contrast, &d->contrast_known,
-                           &d->contrast_fresh, CON_OPS, sizeof(CON_OPS), out);
+                           &d->contrast_fresh, CON_OPS, DDCCI_ARRAY_SIZE(CON_OPS),
+                           out);
+}
+
+/* A live reading of a tracked feature also refreshes the snapshot. */
+static void absorb_reading(ddcci_feature *slot, bool *fresh, const ddcci_feature *got)
+{
+    bool from_caps = slot->from_caps;
+
+    *slot = *got;
+    slot->from_caps = from_caps;
+    *fresh = true;
 }
 
 ddcci_status_t ddcci_get_vcp(ddcci_display *d, uint8_t opcode, ddcci_feature *out)
@@ -587,40 +542,32 @@ ddcci_status_t ddcci_get_vcp(ddcci_display *d, uint8_t opcode, ddcci_feature *ou
         got.from_caps = d->info.contrast.from_caps;
     *out = got;
 
-    if (d->info.brightness.opcode == opcode && d->info.brightness.present) {
-        bool from_caps = d->info.brightness.from_caps;
-
-        d->info.brightness = got;
-        d->info.brightness.from_caps = from_caps;
-        d->brightness_fresh = true;
-    }
-    if (d->info.contrast.opcode == opcode && d->info.contrast.present) {
-        bool from_caps = d->info.contrast.from_caps;
-
-        d->info.contrast = got;
-        d->info.contrast.from_caps = from_caps;
-        d->contrast_fresh = true;
-    }
+    if (d->info.brightness.opcode == opcode && d->info.brightness.present)
+        absorb_reading(&d->info.brightness, &d->brightness_fresh, &got);
+    if (d->info.contrast.opcode == opcode && d->info.contrast.present)
+        absorb_reading(&d->info.contrast, &d->contrast_fresh, &got);
     return DDCCI_OK;
 }
 
-static ddcci_status_t set_vcp_kind(ddcci_display *d, uint8_t opcode,
-                                   uint16_t value, int kind)
+/* ---------- writes ---------- */
+
+ddcci_status_t ddcci_set_vcp(ddcci_display *d, uint8_t opcode, uint16_t value)
 {
-    uint8_t w[8];
+    uint8_t w[DDCCI_PACKET_MAX];
     size_t wn;
     ddcci_status_t st;
 
-    if (!d)
+    if (!d || d->fd < 0)
         return DDCCI_ERR_INVALID_ARG;
-    wn = ddcci_pack_setvcp(opcode, value, w);
-    if (wn == 0)
-        return DDCCI_ERR_INVALID_ARG;
+    if (ddc_known_absent(d))
+        return DDCCI_ERR_NO_DDC;
 
-    st = ddcci_transact(d, w, wn, NULL, 0, 0, NULL, kind);
+    wn = ddcci_pack_setvcp(opcode, value, w);
+    st = ddcci_transact(d, w, wn, NULL, 0, 0, NULL, DDCCI_KIND_SET);
     if (st != DDCCI_OK)
         return st;
 
+    /* The snapshot shows the written value until the next read confirms it. */
     if (d->info.brightness.present && d->info.brightness.opcode == opcode) {
         d->info.brightness.current = value;
         d->brightness_fresh = false;
@@ -632,14 +579,20 @@ static ddcci_status_t set_vcp_kind(ddcci_display *d, uint8_t opcode,
     return DDCCI_OK;
 }
 
-ddcci_status_t ddcci_set_vcp(ddcci_display *d, uint8_t opcode, uint16_t value)
-{
-    return set_vcp_kind(d, opcode, value, DDCCI_KIND_SET);
-}
-
 ddcci_status_t ddcci_save_settings(ddcci_display *d)
 {
-    return set_vcp_kind(d, DDCCI_VCP_SAVE, 1, DDCCI_KIND_SAVE);
+    uint8_t w[DDCCI_PACKET_MAX];
+    size_t wn;
+
+    if (!d || d->fd < 0)
+        return DDCCI_ERR_INVALID_ARG;
+    if (ddc_known_absent(d))
+        return DDCCI_ERR_NO_DDC;
+
+    /* Command 0x0C with no payload. Not Set VCP 0x0C: that VCP code is
+     * Color Temperature Request and would change the panel's setting. */
+    wn = ddcci_pack_save(w);
+    return ddcci_transact(d, w, wn, NULL, 0, 0, NULL, DDCCI_KIND_SAVE);
 }
 
 ddcci_status_t ddcci_get_capabilities(ddcci_display *d, char **ascii, size_t *len)

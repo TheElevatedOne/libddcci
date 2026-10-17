@@ -3,6 +3,8 @@
 #include "ddcci.h"
 #include "ddcci_priv.h"
 
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -535,6 +537,316 @@ static void test_bus_is_not_connector_index(void)
     EXPECT_EQ_U(secondary, 7, "the non-aux adapter is the fallback");
 }
 
+
+static void test_pack_save_is_a_command(void)
+{
+    uint8_t pkt[DDCCI_PACKET_MAX];
+    size_t n = ddcci_pack_save(pkt);
+
+    /* 51 81 0C B2. Not Set VCP 0x0C (51 84 03 0C 00 01 ..), which is
+     * Color Temperature Request. */
+    EXPECT_EQ_U(n, 4, "save frame len");
+    EXPECT_EQ_U(pkt[0], 0x51, "save host");
+    EXPECT_EQ_U(pkt[1], 0x81, "save length 1");
+    EXPECT_EQ_U(pkt[2], 0x0C, "save command");
+    EXPECT_EQ_U(pkt[3], 0xB2, "save checksum 6E^51^81^0C");
+}
+
+static void test_sleep_scale(void)
+{
+    unsigned num = 123;
+    struct ddcci_display *d = calloc(1, sizeof(*d));
+
+    EXPECT(!ddcci_scale_from_double(NAN, &num), "NaN rejected");
+    EXPECT(!ddcci_scale_from_double(-1.0, &num), "negative rejected");
+    EXPECT(!ddcci_scale_from_double(0.0, &num), "zero rejected");
+    EXPECT_EQ_U(num, 123, "rejected value leaves num alone");
+    EXPECT(ddcci_scale_from_double(INFINITY, &num) && num == 800, "inf clamps to 8");
+    EXPECT(ddcci_scale_from_double(0.001, &num) && num == 10, "tiny clamps to 0.1");
+    EXPECT(ddcci_scale_from_double(0.5, &num) && num == 50, "0.5");
+
+    setenv("DDCCI_SLEEP_MULTIPLIER", "nan", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 100, "env nan ignored");
+    setenv("DDCCI_SLEEP_MULTIPLIER", "2", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 200, "env 2");
+    setenv("DDCCI_SLEEP_MULTIPLIER", "1e999", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 100, "env overflow ignored");
+    setenv("DDCCI_SLEEP_MULTIPLIER", "junk", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 100, "env junk ignored");
+    unsetenv("DDCCI_SLEEP_MULTIPLIER");
+
+    if (d) {
+        d->fd = -1;
+        d->scale_num = 100;
+        ddcci_set_sleep_scale(d, NAN);
+        EXPECT_EQ_U(d->scale_num, 100, "set_sleep_scale NaN ignored");
+        ddcci_set_sleep_scale(d, 2.5);
+        EXPECT_EQ_U(d->scale_num, 250, "set_sleep_scale 2.5");
+        EXPECT_EQ_U(ddcci_scale_ms(d, 40), 100, "scaled wait");
+        free(d);
+    }
+}
+
+static void test_numbers_and_strings(void)
+{
+    unsigned long v = 0;
+    const char *end = NULL;
+    char small[4];
+
+    EXPECT(ddcci_parse_uint("42)", 255, &v, &end) && v == 42 && *end == ')', "parse 42");
+    EXPECT(!ddcci_parse_uint("256", 255, &v, NULL), "above max");
+    EXPECT(!ddcci_parse_uint("-1", 255, &v, NULL), "no sign");
+    EXPECT(!ddcci_parse_uint("", 255, &v, NULL), "empty");
+    EXPECT(!ddcci_parse_uint("99999999999999999999999", ULONG_MAX, &v, NULL),
+           "ulong overflow");
+
+    EXPECT_EQ_U(ddcci_i2c_number_in("i2c-2147483647"), INT_MAX, "INT_MAX bus");
+    EXPECT(ddcci_i2c_number_in("i2c-99999999999999999999") < 0, "overflowing bus");
+    EXPECT_EQ_U(ddcci_i2c_number_in("i2c-3/i2c-99999999999999999999"), 3,
+                "overflowing tail keeps the last valid number");
+    EXPECT(ddcci_i2c_number_in("i2c--5") < 0, "negative bus");
+    EXPECT_EQ_U(ddcci_bus_from_devnode("/dev/i2c-12"), 12, "devnode");
+
+    EXPECT(ddcci_strlcpy(small, "abc", sizeof(small)) && strcmp(small, "abc") == 0,
+           "strlcpy fits");
+    EXPECT(!ddcci_strlcpy(small, "abcdef", sizeof(small)) && strcmp(small, "abc") == 0,
+           "strlcpy truncates and terminates");
+    EXPECT(ddcci_strlcpy(small, NULL, sizeof(small)) && small[0] == '\0', "strlcpy NULL");
+
+    EXPECT(ddcci_ascii_icontains("AMDGPU DM aux hw bus 2", "AUX"), "icontains");
+    EXPECT(!ddcci_ascii_icontains("au", "aux"), "needle longer than hay");
+    EXPECT(!ddcci_ascii_icontains(NULL, "aux"), "icontains NULL");
+}
+
+static void test_caps_parse_robustness(void)
+{
+    ddcci_info info;
+
+    ddcci_info_reset(&info);
+    ddcci_parse_capabilities("(vcp(101214)mccs_ver(2.1))", &info);
+    EXPECT(ddcci_info_has_vcp(&info, 0x10) && ddcci_info_has_vcp(&info, 0x12) &&
+           ddcci_info_has_vcp(&info, 0x14), "unspaced run read as pairs");
+    EXPECT_EQ_U(info.n_vcp, 3, "exactly three");
+
+    ddcci_info_reset(&info);
+    ddcci_parse_capabilities("(vcp(10 123456789 12))", &info);
+    EXPECT_EQ_U(info.n_vcp, 2, "odd-length run is skipped, not split");
+
+    ddcci_info_reset(&info);
+    ddcci_parse_capabilities("(vcp(10 Brightness 12 FACE5))", &info);
+    EXPECT(!ddcci_info_has_vcp(&info, 0x0B), "a word is not an opcode");
+    EXPECT_EQ_U(info.n_vcp, 2, "word and odd run ignored");
+
+    ddcci_info_reset(&info);
+    ddcci_parse_capabilities("(xvcp(10)_vcp(11)vcp(12))", &info);
+    EXPECT(ddcci_info_has_vcp(&info, 0x12) && !ddcci_info_has_vcp(&info, 0x10) &&
+           !ddcci_info_has_vcp(&info, 0x11), "tag must not be a word tail");
+
+    ddcci_info_reset(&info);
+    ddcci_parse_capabilities("(vcp(10)mccs_ver(4294967298.1))", &info);
+    EXPECT_EQ_U(info.mccs_major, 0, "overflowing mccs major ignored");
+    ddcci_parse_capabilities("(vcp(10)mccs_ver(2.300))", &info);
+    EXPECT_EQ_U(info.mccs_major, 0, "mccs minor above 255 ignored");
+    ddcci_parse_capabilities("(vcp(10)mccs_ver(3))", &info);
+    EXPECT(info.mccs_major == 3 && info.mccs_minor == 0, "major only");
+
+    ddcci_info_reset(&info);
+    ddcci_parse_capabilities("(vcp(10 12(", &info);
+    EXPECT_EQ_U(info.n_vcp, 2, "unterminated string");
+    ddcci_parse_capabilities("vcp", &info);
+    EXPECT_EQ_U(info.n_vcp, 0, "tag without body");
+
+    {
+        /* Every opcode, then some: the list stops at DDCCI_VCP_MAX. */
+        char big[256 * 3 + 16];
+        size_t o = 0;
+        int i;
+
+        o += (size_t)sprintf(big + o, "(vcp(");
+        for (i = 0; i < 256; i++)
+            o += (size_t)sprintf(big + o, "%02X ", i);
+        sprintf(big + o, "))");
+        ddcci_info_reset(&info);
+        ddcci_parse_capabilities(big, &info);
+        EXPECT_EQ_U(info.n_vcp, 256, "all 256 opcodes");
+    }
+}
+
+static void test_unpack_short_frames(void)
+{
+    uint8_t f[16];
+    ddcci_feature feat;
+    const uint8_t *data = NULL;
+    size_t dlen = 0;
+    uint16_t off = 0;
+
+    /* Get VCP reply that claims success with only 3 payload bytes. */
+    f[0] = 0x6E; f[1] = 0x83; f[2] = 0x02; f[3] = 0x00; f[4] = 0x10;
+    f[5] = ddcci_xor(DDCCI_HOST_XOR, f, 5);
+    EXPECT_EQ_U(ddcci_unpack_getvcp(f, 6, 0x10, &feat), DDCCI_ERR_PARSE, "short ok reply");
+    /* Declared length past the buffer. */
+    EXPECT_EQ_U(ddcci_unpack_getvcp(f, 5, 0x10, &feat), DDCCI_ERR_PARSE, "truncated");
+    /* Unsupported for a different opcode. */
+    f[0] = 0x6E; f[1] = 0x83; f[2] = 0x02; f[3] = 0x01; f[4] = 0x12;
+    f[5] = ddcci_xor(DDCCI_HOST_XOR, f, 5);
+    EXPECT_EQ_U(ddcci_unpack_getvcp(f, 6, 0x10, &feat), DDCCI_ERR_PARSE,
+                "unsupported for another opcode");
+    /* Caps reply with an offset but no data. */
+    f[0] = 0x6E; f[1] = 0x83; f[2] = 0xE3; f[3] = 0x00; f[4] = 0x20;
+    f[5] = ddcci_xor(DDCCI_HOST_XOR, f, 5);
+    EXPECT_EQ_U(ddcci_unpack_caps_any(f, 6, &data, &dlen, &off), DDCCI_OK, "empty caps");
+    EXPECT(dlen == 0 && off == 0x20, "empty caps fields");
+    /* Caps reply too short for an offset. */
+    f[0] = 0x6E; f[1] = 0x82; f[2] = 0xE3; f[3] = 0x00;
+    f[4] = ddcci_xor(DDCCI_HOST_XOR, f, 4);
+    EXPECT_EQ_U(ddcci_unpack_caps_any(f, 5, &data, &dlen, &off), DDCCI_ERR_PARSE,
+                "caps without offset");
+}
+
+static void test_caps_assembly(void)
+{
+    ddcci_caps_asm a;
+    bool done = false;
+
+    /* Two fragments, then the terminating NUL in a third. */
+    ddcci_caps_asm_init(&a);
+    EXPECT_EQ_U(ddcci_caps_feed(&a, 0, (const uint8_t *)"(vcp(", 5, &done), DDCCI_OK, "f1");
+    EXPECT(!done && a.offset == 5, "advance 5");
+    EXPECT_EQ_U(ddcci_caps_feed(&a, 5, (const uint8_t *)"10 12", 5, &done), DDCCI_OK, "f2");
+    EXPECT_EQ_U(ddcci_caps_feed(&a, 10, (const uint8_t *)"))\0junk", 7, &done), DDCCI_OK, "f3");
+    EXPECT(done, "NUL ends");
+    EXPECT(a.buf && strcmp(a.buf, "(vcp(10 12))") == 0, "assembled");
+    EXPECT_EQ_U(a.offset, 13, "offset counts the NUL");
+    ddcci_caps_asm_free(&a);
+    EXPECT(a.buf == NULL && a.len == 0, "freed");
+
+    /* A wrong offset is re-requested once, then accepted when right. */
+    ddcci_caps_asm_init(&a);
+    ddcci_caps_feed(&a, 0, (const uint8_t *)"abc", 3, &done);
+    ddcci_caps_feed(&a, 7, (const uint8_t *)"XYZ", 3, &done);
+    EXPECT(!done && a.offset == 3 && a.len == 3, "mismatch not appended");
+    ddcci_caps_feed(&a, 3, (const uint8_t *)"def", 3, &done);
+    EXPECT(!done && a.buf && strcmp(a.buf, "abcdef") == 0, "retry accepted");
+    /* Two mismatches in a row end the string without splicing. */
+    ddcci_caps_feed(&a, 1, (const uint8_t *)"bcd", 3, &done);
+    EXPECT(!done, "first mismatch retries");
+    ddcci_caps_feed(&a, 1, (const uint8_t *)"bcd", 3, &done);
+    EXPECT(done && strcmp(a.buf, "abcdef") == 0, "second mismatch stops cleanly");
+    ddcci_caps_asm_free(&a);
+
+    /* Replay from offset 0 is the end. */
+    ddcci_caps_asm_init(&a);
+    ddcci_caps_feed(&a, 0, (const uint8_t *)"abc", 3, &done);
+    ddcci_caps_feed(&a, 0, (const uint8_t *)"abc", 3, &done);
+    EXPECT(done && a.len == 3, "replay ends");
+    ddcci_caps_asm_free(&a);
+
+    /* Empty fragment is the end. */
+    ddcci_caps_asm_init(&a);
+    ddcci_caps_feed(&a, 0, (const uint8_t *)"abc", 3, &done);
+    ddcci_caps_feed(&a, 3, NULL, 0, &done);
+    EXPECT(done && a.len == 3, "empty ends");
+    ddcci_caps_asm_free(&a);
+
+    /* A panel that never ends stops at DDCCI_CAPS_MAX bytes. */
+    {
+        uint8_t frag[32];
+        unsigned i;
+
+        memset(frag, 'A', sizeof(frag));
+        ddcci_caps_asm_init(&a);
+        done = false;
+        for (i = 0; i < 10000 && !done; i++)
+            EXPECT_EQ_U(ddcci_caps_feed(&a, (uint16_t)a.offset, frag, sizeof(frag), &done),
+                        DDCCI_OK, "endless feed");
+        EXPECT(done, "endless string stops");
+        EXPECT_EQ_U(a.len, DDCCI_CAPS_MAX, "capped length");
+        EXPECT(a.buf && strlen(a.buf) == DDCCI_CAPS_MAX, "capped and terminated");
+        ddcci_caps_asm_free(&a);
+    }
+
+    /* One-byte fragments are not cut short by a fragment cap. */
+    {
+        const char *want = "(prot(monitor)type(lcd)vcp(10 12 14 16 18 1A 52 60 AC AE B6 C6 C8 DF)mccs_ver(2.2))";
+        size_t i, n = strlen(want);
+
+        ddcci_caps_asm_init(&a);
+        done = false;
+        for (i = 0; i <= n && !done; i++)
+            ddcci_caps_feed(&a, (uint16_t)a.offset, (const uint8_t *)want + i, 1, &done);
+        EXPECT(done && a.buf && strcmp(a.buf, want) == 0, "byte-at-a-time panel");
+        ddcci_caps_asm_free(&a);
+    }
+
+    EXPECT_EQ_U(ddcci_caps_feed(NULL, 0, NULL, 0, &done), DDCCI_ERR_INVALID_ARG, "null asm");
+}
+
+/* Deterministic xorshift, so a failure reproduces. */
+static uint32_t rng_state = 0x12345678u;
+
+static uint32_t rng(void)
+{
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    return rng_state;
+}
+
+/* Random input into every parser. Run under -fsanitize=address,undefined
+ * (make asan) this is what catches an out-of-bounds read. Each buffer is
+ * heap-allocated at its exact size so ASan sees the edge. */
+static void test_parsers_random_input(void)
+{
+    static const char alphabet[] = "()0123456789ABCDEFabcdefvcpmcs_ver. xyz";
+    int iter;
+
+    for (iter = 0; iter < 20000; iter++) {
+        size_t n = rng() % 140u;
+        uint8_t *buf = malloc(n ? n : 1);
+        char *str = malloc(n + 1);
+        ddcci_feature f;
+        ddcci_info info;
+        ddcci_edid e;
+        const uint8_t *data;
+        size_t dlen, flen, i;
+        uint16_t off;
+        bool is_null;
+
+        if (!buf || !str) {
+            free(buf);
+            free(str);
+            continue;
+        }
+        for (i = 0; i < n; i++) {
+            buf[i] = (uint8_t)rng();
+            str[i] = alphabet[rng() % (sizeof(alphabet) - 1)];
+        }
+        str[n] = '\0';
+        /* Make a valid header and checksum often enough to reach the payload. */
+        if (n >= 3 && (iter & 1)) {
+            size_t len = (rng() % (n - 2)) & 0x7Fu;
+
+            buf[0] = 0x6E;
+            buf[1] = (uint8_t)(0x80u | len);
+            if (iter & 2)
+                buf[2] = (iter & 4) ? 0x02 : 0xE3;
+            buf[2 + len] = ddcci_xor(DDCCI_HOST_XOR, buf, 2 + len);
+        }
+
+        (void)ddcci_frame_split(buf, n, &flen, &is_null);
+        (void)ddcci_unpack_getvcp(buf, n, (uint8_t)rng(), &f);
+        (void)ddcci_unpack_caps_any(buf, n, &data, &dlen, &off);
+        if (n >= 8)
+            memcpy(buf, "\x00\xFF\xFF\xFF\xFF\xFF\xFF\x00", 8);
+        (void)ddcci_parse_edid(buf, n, &e);
+        ddcci_info_reset(&info);
+        (void)ddcci_parse_capabilities(str, &info);
+        EXPECT(info.n_vcp <= DDCCI_VCP_MAX, "n_vcp bounded");
+        free(buf);
+        free(str);
+    }
+}
+
 int main(void)
 {
     test_strerror();
@@ -558,6 +870,13 @@ int main(void)
     test_caps_case_and_probe_fields();
     test_edid_text_and_mfg();
     test_bus_is_not_connector_index();
+    test_pack_save_is_a_command();
+    test_sleep_scale();
+    test_numbers_and_strings();
+    test_caps_parse_robustness();
+    test_unpack_short_frames();
+    test_caps_assembly();
+    test_parsers_random_input();
 
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

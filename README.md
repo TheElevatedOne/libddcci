@@ -55,6 +55,8 @@ HDMI, DisplayPort, and USB-C usually do.
 ```sh
 make            # static lib, shared lib, ddcci-probe, libddcci.pc
 make test       # protocol / EDID / capabilities tests; no monitor and no root
+make asan       # the same tests under AddressSanitizer + UBSan
+make fuzz       # libFuzzer over every parser (clang; FUZZ_SECONDS=30)
 make install PREFIX=/usr/local
 sudo ldconfig   # if the dynamic linker does not already search /usr/local/lib
 ```
@@ -83,13 +85,14 @@ ddcci-probe --bus 7                      # full snapshot of /dev/i2c-7
 ddcci-probe --connector DP-1 --get brightness
 ddcci-probe --bus 7 --set brightness 40 --save
 ddcci-probe --bus 7 --set 0x12 50        # one write, no capabilities read
+ddcci-probe --bus 7 --caps               # raw capabilities string
 ddcci-probe --sleep-scale 0.5 --bus 7 --get brightness
 ```
 
 `--set brightness` tries VCP `0x10`, then `0x13`, then `0x6B`, and writes the
 one the panel actually answers. `--set 0xNN` does not probe; it is a single
-I2C write. `--save` sends MCCS "Save Current Settings" (`0x0C`). Many panels
-forget a Set VCP across power-off until that is sent.
+I2C write. `--save` sends the DDC/CI "Save Current Settings" command (`0x0C`).
+Many panels forget a Set VCP across power-off until that is sent.
 
 With no `--bus` or `--connector`, a read or write uses the only connected
 output that speaks DDC/CI. An internal eDP port is skipped after a quick NACK
@@ -168,8 +171,8 @@ another program that does not lock, during a call.
 | `ddcci_has_ddc` | Slave `0x37` answered a real DDC/CI frame. A timeout is not cached |
 | `ddcci_find_brightness` / `ddcci_find_contrast` | Resolve the opcode and read the live value |
 | `ddcci_get_vcp` / `ddcci_set_vcp` | Any opcode |
-| `ddcci_save_settings` | VCP `0x0C` = 1 |
-| `ddcci_get_capabilities` | Capabilities text. Caller `free`s it. A timeout can be retried |
+| `ddcci_save_settings` | DDC/CI command `0x0C` (Save Current Settings) |
+| `ddcci_get_capabilities` | Capabilities text. Caller `free`s it. A timeout, even partway through, is not cached and can be retried |
 | `ddcci_set_sleep_scale` | Per-handle wait multiplier |
 | `ddcci_parse_edid` / `ddcci_parse_capabilities` | Pure parsers, no I2C |
 | `ddcci_strerror` | Status text |
@@ -241,7 +244,12 @@ the buffer; it is included in the checksum):
 | last | XOR | `0x6E` XOR every byte of the message |
 
 Get VCP brightness: `51 82 01 10 AC`  
-Set VCP contrast to 80: `51 84 03 12 00 50 FA`
+Set VCP contrast to 80: `51 84 03 12 00 50 FA`  
+Save Current Settings: `51 81 0C B2`
+
+Save is a command byte, not a VCP feature. VCP `0x0C` is Color Temperature
+Request; writing it does not save anything. Before 0.4.0,
+`ddcci_save_settings()` sent Set VCP `0x0C` = 1 by mistake.
 
 Replies are checksummed with seed `0x50` over the whole received frame,
 including the checksum byte. The XOR is 0 when the frame is intact. The first
@@ -266,6 +274,8 @@ I2C map on the DDC link: `0x50` EDID EEPROM, `0x37` DDC/CI.
 5. Adapters DRM does not reference are scanned too. Skipped without an open:
    SMBus (motherboard sensors), AMD "i2c bit bus OEM" adapters, disconnected
    DRM ports, and the adapter a connector already named but did not select.
+
+`ddcci_find_displays()` returns the list sorted by bus number.
 
 `ddcci_open_connector("DP-1")` or `"card0-HDMI-A-1"` resolves the bus from
 sysfs and opens it. It does not probe the other connectors. A short name that
@@ -308,12 +318,13 @@ not fail the whole list. Open that bus and call `ddcci_get_vcp()` or
 ```
 include/ddcci.h           public API
 src/ddcci.c               open, query, get, set, capabilities assembly
-src/ddcci_parse.c         checksums, packets, EDID, capabilities parser
+src/ddcci_parse.c         checksums, packets, EDID, capabilities assembly and parser
 src/ddcci_i2c.c           I2C_RDWR, flock, adaptive waits, chunked EDID
 src/ddcci_enum.c          DRM + leftover /dev/i2c-* discovery
 src/libddcci.map          shared-library symbol versions
 examples/ddcci-probe.c    command-line tool
-tests/test_ddcci.c        protocol, EDID, and capabilities tests
+tests/test_ddcci.c        protocol, EDID, capabilities, and random-input tests
+tests/fuzz_parse.c        libFuzzer target for the parsers
 ```
 
 ## License

@@ -6,6 +6,7 @@
  *   ddcci-probe --connector DP-1 --get brightness
  *   ddcci-probe --bus 7 --set brightness 40 --save
  *   ddcci-probe --bus 7 --set 0x10 40
+ *   ddcci-probe --bus 7 --caps          raw capabilities string
  *
  * Needs read/write on /dev/i2c-N (root, or the i2c group).
  * DDCCI_SLEEP_MULTIPLIER or --sleep-scale adjusts protocol waits.
@@ -17,6 +18,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -143,9 +145,11 @@ static void usage(FILE *fp)
             "  --set brightness N      resolve 0x10, else 0x13, else 0x6B, then write N\n"
             "  --set contrast N\n"
             "  --set 0xNN N            write an opcode directly (one I2C transaction)\n"
-            "  --save                  MCCS Save Current Settings after the writes\n"
+            "  --save                  DDC/CI Save Current Settings after the writes\n"
+            "  --caps                  print the raw capabilities string\n"
             "  --sleep-scale F         wait multiplier for this process (0.1 .. 8, default 1)\n"
             "  -h, --help\n"
+            "  --version\n"
             "\n"
             "  Environment: DDCCI_SLEEP_MULTIPLIER (same knob, read when a display is opened).\n");
 }
@@ -187,9 +191,12 @@ static int parse_u16(const char *s, unsigned *out)
     char *end = NULL;
     unsigned long v;
 
+    /* strtoul accepts "-1" and leading blanks; a value must start with a digit. */
+    if (s[0] < '0' || s[0] > '9')
+        return -1;
     errno = 0;
     v = strtoul(s, &end, 0);
-    if (errno || !s[0] || end == s || *end || v > 65535ul)
+    if (errno || end == s || *end || v > 65535ul)
         return -1;
     *out = (unsigned)v;
     return 0;
@@ -200,9 +207,11 @@ static int parse_bus(const char *s, int *bus)
     char *end = NULL;
     long v;
 
+    if (s[0] < '0' || s[0] > '9')
+        return -1;
     errno = 0;
     v = strtol(s, &end, 10);
-    if (errno || !s[0] || end == s || *end || v < 0 || v > 4096)
+    if (errno || end == s || *end || v < 0 || v > 4096)
         return -1;
     *bus = (int)v;
     return 0;
@@ -221,12 +230,8 @@ struct get_op {
     uint8_t op;
 };
 
-/* Connected DRM connectors, not I2C bus numbers. "DP-3" is the third
- * DisplayPort on the card; ddcci_open_connector picks the adapter that
- * actually carries DDC/CI (the AUX child on AMD, not the ddc symlink).
- * Several outputs are narrowed with one Get VCP each — eDP NACKs, a DDC
- * panel answers. Returns 0 with *out open, 1 if an error was printed,
- * -1 if DRM has nothing to open, -2 if ambiguous. */
+/* Names of connected DRM connectors, at most max. *overflow is set when
+ * there were more. */
 static int connected_connectors(char names[][256], int max, int *overflow)
 {
     DIR *dir;
@@ -265,6 +270,12 @@ static int connected_connectors(char names[][256], int max, int *overflow)
     return n;
 }
 
+/* Connected DRM connectors, not I2C bus numbers. "DP-3" is the third
+ * DisplayPort on the card; ddcci_open_connector picks the adapter that
+ * actually carries DDC/CI (the AUX child on AMD, not the ddc symlink).
+ * Several outputs are narrowed with one Get VCP each — eDP NACKs, a DDC
+ * panel answers. Returns 0 with *out open, 1 if an error was printed,
+ * -1 if DRM has nothing to open, -2 if ambiguous. */
 static int open_sole_drm(ddcci_display **out)
 {
     char names[16][256];
@@ -436,10 +447,28 @@ static int resolve_named(ddcci_display *d, int named, uint8_t *op)
     return 0;
 }
 
+static int print_caps(ddcci_display *d)
+{
+    char *caps = NULL;
+    size_t len = 0;
+    ddcci_status_t st = ddcci_get_capabilities(d, &caps, &len);
+
+    if (st != DDCCI_OK) {
+        fprintf(stderr, "ddcci-probe: capabilities: %s\n", ddcci_strerror(st));
+        return 1;
+    }
+    printf("%s\n", caps);
+    free(caps);
+    return 0;
+}
+
 static int do_ops(ddcci_display *d, const struct set_op *sets, int nset,
-                  const struct get_op *gets, int nget, int do_save)
+                  const struct get_op *gets, int nget, int do_save, int do_caps)
 {
     int i;
+
+    if (do_caps && print_caps(d) != 0)
+        return 1;
 
     for (i = 0; i < nset; i++) {
         uint8_t op = sets[i].op;
@@ -495,6 +524,7 @@ int main(int argc, char **argv)
     const char *connector = NULL;
     double scale = -1.0;
     int do_save = 0;
+    int do_caps = 0;
     int nset = 0, nget = 0;
     int i;
     struct set_op sets[MAX_OPS];
@@ -508,23 +538,37 @@ int main(int argc, char **argv)
             usage(stdout);
             return 0;
         }
-        if (strcmp(argv[i], "--bus") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--version") == 0) {
+            printf("ddcci-probe %s\n", DDCCI_VERSION_STRING);
+            return 0;
+        }
+        if ((strcmp(argv[i], "--bus") == 0 || strcmp(argv[i], "--connector") == 0 ||
+             strcmp(argv[i], "--sleep-scale") == 0 || strcmp(argv[i], "--get") == 0) &&
+            i + 1 >= argc) {
+            fprintf(stderr, "ddcci-probe: %s needs a value (try --help)\n", argv[i]);
+            return 2;
+        }
+        if (strcmp(argv[i], "--set") == 0 && i + 2 >= argc) {
+            fprintf(stderr, "ddcci-probe: --set needs a feature and a value\n");
+            return 2;
+        }
+        if (strcmp(argv[i], "--bus") == 0) {
             if (parse_bus(argv[++i], &bus) != 0) {
                 fprintf(stderr, "ddcci-probe: bad bus '%s'\n", argv[i]);
                 return 2;
             }
             continue;
         }
-        if (strcmp(argv[i], "--connector") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--connector") == 0) {
             connector = argv[++i];
             continue;
         }
-        if (strcmp(argv[i], "--sleep-scale") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--sleep-scale") == 0) {
             char *end = NULL;
 
             errno = 0;
             scale = strtod(argv[++i], &end);
-            if (errno || end == argv[i] || *end || scale <= 0.0) {
+            if (errno || end == argv[i] || *end || !isfinite(scale) || scale <= 0.0) {
                 fprintf(stderr, "ddcci-probe: bad sleep scale '%s'\n", argv[i]);
                 return 2;
             }
@@ -534,7 +578,11 @@ int main(int argc, char **argv)
             do_save = 1;
             continue;
         }
-        if (strcmp(argv[i], "--get") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--caps") == 0) {
+            do_caps = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--get") == 0) {
             if (nget >= MAX_OPS || parse_feature(argv[++i], &gets[nget].named, &gets[nget].op) != 0) {
                 fprintf(stderr, "ddcci-probe: bad --get (brightness, contrast, or 0xNN)\n");
                 return 2;
@@ -542,7 +590,7 @@ int main(int argc, char **argv)
             nget++;
             continue;
         }
-        if (strcmp(argv[i], "--set") == 0 && i + 2 < argc) {
+        if (strcmp(argv[i], "--set") == 0) {
             unsigned value;
 
             if (nset >= MAX_OPS ||
@@ -570,7 +618,7 @@ int main(int argc, char **argv)
         }
     }
 
-    list_only = (nset == 0 && nget == 0 && !do_save);
+    list_only = (nset == 0 && nget == 0 && !do_save && !do_caps);
     if (list_only && bus < 0 && !connector)
         return probe_all();
 
@@ -590,7 +638,7 @@ int main(int argc, char **argv)
         return rc;
     if (scale > 0.0)
         ddcci_set_sleep_scale(d, scale);
-    rc = do_ops(d, sets, nset, gets, nget, do_save);
+    rc = do_ops(d, sets, nset, gets, nget, do_save, do_caps);
     ddcci_close(d);
     return rc;
 }

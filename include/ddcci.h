@@ -12,6 +12,8 @@
  *
  * A ddcci_display is not safe to share across threads. Two handles may be
  * used concurrently only when they are different I2C buses.
+ *
+ * Strings in the structs below are always NUL-terminated.
  */
 
 #ifndef DDCCI_H
@@ -30,9 +32,9 @@ extern "C" {
 #endif
 
 #define DDCCI_VERSION_MAJOR 0
-#define DDCCI_VERSION_MINOR 3
+#define DDCCI_VERSION_MINOR 4
 #define DDCCI_VERSION_PATCH 0
-#define DDCCI_VERSION_STRING "0.3.0"
+#define DDCCI_VERSION_STRING "0.4.0"
 
 /* 7-bit I2C slave addresses */
 #define DDCCI_ADDR_DDC 0x37u
@@ -42,9 +44,15 @@ extern "C" {
 #define DDCCI_VCP_BRIGHTNESS 0x10u
 #define DDCCI_VCP_CONTRAST 0x12u
 #define DDCCI_VCP_BACKLIGHT 0x13u
-#define DDCCI_VCP_SAVE 0x0Cu /* Save Current Settings */
 #define DDCCI_VCP_BACKLIGHT_WHITE 0x6Bu
 #define DDCCI_VCP_VERSION 0xDFu
+
+/* DDC/CI "Save Current Settings" is a command code, not a VCP feature.
+ * VCP 0x0C is Color Temperature Request; do not ddcci_set_vcp() it to save.
+ * Use ddcci_save_settings(). */
+#define DDCCI_CMD_SAVE_SETTINGS 0x0Cu
+/* Deprecated alias kept for source compatibility. */
+#define DDCCI_VCP_SAVE DDCCI_CMD_SAVE_SETTINGS
 
 /* ddcci_feature.type */
 #define DDCCI_VCP_TYPE_CONTINUOUS 0x00u
@@ -117,6 +125,7 @@ typedef struct ddcci_info {
 /*
  * Probe connected DRM connectors, then I2C adapters that DRM does not own.
  * SMBus adapters and disconnected DRM ports are not probed.
+ * Results are sorted by I2C bus number; entries with no bus come last.
  * On success *list is NULL when *count is 0. Free with ddcci_free_info_list().
  * This reads each panel's capabilities string, so it is the slow call.
  */
@@ -169,15 +178,16 @@ ddcci_status_t ddcci_get_vcp(ddcci_display *d, uint8_t opcode,
  * delay is applied before the next command on this handle, not here. */
 ddcci_status_t ddcci_set_vcp(ddcci_display *d, uint8_t opcode, uint16_t value);
 
-/* MCCS Save Current Settings (opcode 0x0C, value 1). Many panels drop
+/* DDC/CI Save Current Settings (command 0x0C, no payload). Many panels drop
  * Set VCP changes on power-off until this is sent. */
 ddcci_status_t ddcci_save_settings(ddcci_display *d);
 
 /*
  * Scale protocol waits on this handle. 1.0 is the default (already below
  * the 1998 spec ceilings, then trimmed per panel). Useful range is about
- * 0.2 to 4. 0.1 and 8.0 are the clamps. The same knob is the environment
- * variable DDCCI_SLEEP_MULTIPLIER, read when the handle is opened.
+ * 0.2 to 4. 0.1 and 8.0 are the clamps; NaN and non-positive values are
+ * ignored. The same knob is the environment variable
+ * DDCCI_SLEEP_MULTIPLIER, read when the handle is opened.
  */
 void ddcci_set_sleep_scale(ddcci_display *d, double scale);
 

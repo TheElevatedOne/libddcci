@@ -2,6 +2,8 @@
 #
 #   make            build the library, the probe tool, and the pkg-config file
 #   make test       unit tests and a link check (no monitor, no root)
+#   make asan       unit tests under AddressSanitizer + UBSan
+#   make fuzz       libFuzzer target for the parsers (needs clang)
 #   make install    install under PREFIX (default /usr/local)
 #   make uninstall
 #
@@ -22,7 +24,7 @@ BINDIR       ?= $(PREFIX)/bin
 PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
 DESTDIR      ?=
 
-VERSION := 0.3.0
+VERSION := 0.4.0
 SOMAJOR := 1
 
 CC      ?= gcc
@@ -48,12 +50,12 @@ DEP := $(OBJ:.o=.d)
 
 .DELETE_ON_ERROR:
 
-.PHONY: all test check probe install uninstall clean help
+.PHONY: all test check asan fuzz probe install uninstall clean help
 
 all: build/libddcci.a build/libddcci.so.$(VERSION) build/ddcci-probe build/libddcci.pc
 
 help:
-	@echo "targets:   all test check probe install uninstall clean"
+	@echo "targets:   all test check asan fuzz probe install uninstall clean"
 	@echo "variables: PREFIX DESTDIR CC CFLAGS LDFLAGS WERROR=1"
 	@echo "version:   $(VERSION)"
 
@@ -118,6 +120,31 @@ test: build/test_ddcci build/link_static build/link_shared
 	fi
 
 check: test
+
+# Sanitizer build of the library and the unit tests, in its own directory so
+# it never mixes with the release objects.
+SAN_FLAGS := -std=c11 -g -O1 -fno-omit-frame-pointer \
+	-fsanitize=address,undefined -fno-sanitize-recover=all \
+	-Wall -Wextra -Wpedantic -Wshadow -Wmissing-prototypes \
+	-Wstrict-prototypes -Wwrite-strings $(WERROR_FLAG)
+
+build/asan:
+	mkdir -p build/asan
+
+build/asan/test_ddcci: tests/test_ddcci.c $(SRC) include/ddcci.h src/ddcci_priv.h | build/asan
+	$(CC) $(SAN_FLAGS) -DDDCCI_BUILD $(CPPFLAGS) -o $@ tests/test_ddcci.c $(SRC)
+
+asan: build/asan/test_ddcci
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./build/asan/test_ddcci
+
+FUZZ_CC ?= clang
+
+build/fuzz_parse: tests/fuzz_parse.c src/ddcci_parse.c include/ddcci.h src/ddcci_priv.h | build
+	$(FUZZ_CC) -std=c11 -g -O1 -fsanitize=fuzzer,address,undefined \
+		-DDDCCI_BUILD $(CPPFLAGS) -o $@ tests/fuzz_parse.c src/ddcci_parse.c
+
+fuzz: build/fuzz_parse
+	./build/fuzz_parse -max_total_time=$${FUZZ_SECONDS:-30}
 
 probe: build/ddcci-probe
 	./build/ddcci-probe
