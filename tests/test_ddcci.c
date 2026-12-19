@@ -616,6 +616,113 @@ static void test_numbers_and_strings(void)
     EXPECT(ddcci_ascii_icontains("AMDGPU DM aux hw bus 2", "AUX"), "icontains");
     EXPECT(!ddcci_ascii_icontains("au", "aux"), "needle longer than hay");
     EXPECT(!ddcci_ascii_icontains(NULL, "aux"), "icontains NULL");
+
+    /* A digit above max must not wrap the overflow check. */
+    EXPECT(!ddcci_parse_uint("7", 5, &v, NULL), "digit above a small max");
+    EXPECT(ddcci_parse_uint("5", 5, &v, NULL) && v == 5, "digit equal to max");
+    EXPECT(ddcci_parse_uint("0", 0, &v, NULL) && v == 0, "zero with max 0");
+    EXPECT(!ddcci_parse_uint("1", 0, &v, NULL), "one with max 0");
+}
+
+/* The multiplier is parsed without strtod(), so a comma-decimal locale in
+ * the host program cannot turn "0.5" into 0. */
+static void test_decimal_is_locale_free(void)
+{
+    double x = -1.0;
+
+    EXPECT(ddcci_parse_decimal("0.5", &x) && fabs(x - 0.5) < 1e-9, "0.5");
+    EXPECT(ddcci_parse_decimal("0,5", &x) && fabs(x - 0.5) < 1e-9, "0,5");
+    EXPECT(ddcci_parse_decimal(".25", &x) && fabs(x - 0.25) < 1e-9, ".25");
+    EXPECT(ddcci_parse_decimal("2.", &x) && fabs(x - 2.0) < 1e-9, "2.");
+    EXPECT(ddcci_parse_decimal(" 1.5\n", &x) && fabs(x - 1.5) < 1e-9, "blanks");
+    EXPECT(ddcci_parse_decimal("99999999999999999999999999", &x) && x >= 1e9,
+           "huge integer part stays finite");
+    EXPECT(!ddcci_parse_decimal("", &x), "empty");
+    EXPECT(!ddcci_parse_decimal(".", &x), "lone dot");
+    EXPECT(!ddcci_parse_decimal("-1", &x), "sign");
+    EXPECT(!ddcci_parse_decimal("1e3", &x), "exponent");
+    EXPECT(!ddcci_parse_decimal("2x", &x), "trailing junk");
+    EXPECT(!ddcci_parse_decimal("1.2.3", &x), "two dots");
+    EXPECT(!ddcci_parse_decimal(NULL, &x), "NULL");
+
+    setenv("DDCCI_SLEEP_MULTIPLIER", "0.5", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 50, "env 0.5");
+    setenv("DDCCI_SLEEP_MULTIPLIER", "0,5", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 50, "env 0,5");
+    setenv("DDCCI_SLEEP_MULTIPLIER", "2abc", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 100, "env trailing junk ignored");
+    setenv("DDCCI_SLEEP_MULTIPLIER", "0", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 100, "env zero ignored");
+    setenv("DDCCI_SLEEP_MULTIPLIER", "100", 1);
+    EXPECT_EQ_U(ddcci_default_scale_num(), 800, "env clamps high");
+    unsetenv("DDCCI_SLEEP_MULTIPLIER");
+}
+
+/* The fallback scan must not write to buses that cannot hold a monitor. */
+static void test_adapter_filters(void)
+{
+    EXPECT(ddcci_adapter_name_ignorable("SMBus PIIX4 adapter port 0 at 0b00"), "piix4");
+    EXPECT(ddcci_adapter_name_ignorable("SMBus I801 adapter at efa0"), "i801");
+    EXPECT(ddcci_adapter_name_ignorable("AMDGPU SMU 0"), "amdgpu smu");
+    EXPECT(ddcci_adapter_name_ignorable("i2c bit bus OEM 0x97"), "bit bus oem");
+    EXPECT(ddcci_adapter_name_ignorable("Synopsys DesignWare I2C adapter"), "designware");
+    EXPECT(!ddcci_adapter_name_ignorable("AMDGPU DM aux hw bus 0"), "amd aux kept");
+    EXPECT(!ddcci_adapter_name_ignorable("AMDGPU DM i2c hw bus 1"), "amd hw kept");
+    EXPECT(!ddcci_adapter_name_ignorable("NVIDIA i2c adapter 1 at 1:00.0"), "nvidia kept");
+    EXPECT(!ddcci_adapter_name_ignorable("i915 gmbus dpb"), "i915 kept");
+    EXPECT(!ddcci_adapter_name_ignorable("DesignWare HDMI"), "dw-hdmi kept");
+    EXPECT(!ddcci_adapter_name_ignorable(""), "unnamed kept");
+    EXPECT(!ddcci_adapter_name_ignorable(NULL), "NULL kept");
+
+    EXPECT(ddcci_pci_class_may_carry_ddc("0x030000"), "VGA controller");
+    EXPECT(ddcci_pci_class_may_carry_ddc("0x038000"), "other display controller");
+    EXPECT(ddcci_pci_class_may_carry_ddc("0x0a0000"), "docking station");
+    EXPECT(!ddcci_pci_class_may_carry_ddc("0x0c0500"), "SMBus controller");
+    EXPECT(!ddcci_pci_class_may_carry_ddc("0x0c8000"), "serial bus controller");
+    EXPECT(!ddcci_pci_class_may_carry_ddc("0x040300"), "audio device");
+    EXPECT(ddcci_pci_class_may_carry_ddc(NULL), "no PCI parent");
+    EXPECT(ddcci_pci_class_may_carry_ddc(""), "empty class");
+    EXPECT(ddcci_pci_class_may_carry_ddc("garbage"), "unparsable class");
+    EXPECT(ddcci_pci_class_may_carry_ddc("0x0c05"), "short class is not guessed");
+    EXPECT(ddcci_pci_class_may_carry_ddc("0x0c050000"), "long class is not guessed");
+}
+
+/* Failed opens leave no dangling pointer and name the right error. */
+static void test_open_failures(void)
+{
+    ddcci_display *d = (ddcci_display *)&d;
+    char *caps = (char *)&d;
+    size_t len = 7;
+    char *buf = NULL;
+    size_t blen = 9, bcap = 9;
+    bool done = false;
+    const uint8_t frag[] = { 'v', 'c', 'p' };
+
+    EXPECT(ddcci_open(-1, &d) == DDCCI_ERR_INVALID_ARG && d == NULL, "open(-1)");
+    d = (ddcci_display *)&d;
+    EXPECT(ddcci_open_path("", &d) == DDCCI_ERR_INVALID_ARG && d == NULL, "open_path empty");
+    d = (ddcci_display *)&d;
+    EXPECT(ddcci_open_path("/nonexistent/i2c-3", &d) == DDCCI_ERR_NO_DEVICE && d == NULL,
+           "missing node");
+    d = (ddcci_display *)&d;
+    /* Opens, but is not an i2c-dev node. */
+    EXPECT(ddcci_open_path("/dev/null", &d) == DDCCI_ERR_NO_DEVICE && d == NULL,
+           "not an i2c node");
+    d = (ddcci_display *)&d;
+    EXPECT(ddcci_open_connector("", &d) == DDCCI_ERR_INVALID_ARG && d == NULL,
+           "open_connector empty");
+    d = (ddcci_display *)&d;
+    EXPECT(ddcci_open_connector("NoSuchConnector-99", &d) == DDCCI_ERR_NO_DEVICE &&
+           d == NULL, "unknown connector");
+
+    EXPECT(ddcci_get_capabilities(NULL, &caps, &len) == DDCCI_ERR_INVALID_ARG &&
+           caps == NULL && len == 0, "caps out-params cleared");
+
+    /* No buffer yet: stale length and capacity must not be trusted. */
+    EXPECT(ddcci_caps_append(&buf, &blen, &bcap, frag, sizeof(frag), &done) == DDCCI_OK &&
+           buf && blen == 3 && bcap > 3 && memcmp(buf, "vcp", 4) == 0,
+           "append into a NULL buffer with stale sizes");
+    free(buf);
 }
 
 static void test_caps_parse_robustness(void)
@@ -873,6 +980,9 @@ int main(void)
     test_pack_save_is_a_command();
     test_sleep_scale();
     test_numbers_and_strings();
+    test_decimal_is_locale_free();
+    test_adapter_filters();
+    test_open_failures();
     test_caps_parse_robustness();
     test_unpack_short_frames();
     test_caps_assembly();

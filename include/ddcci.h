@@ -19,13 +19,13 @@
 #ifndef DDCCI_H
 #define DDCCI_H
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #if defined(DDCCI_BUILD) && defined(__GNUC__)
 #pragma GCC visibility push(default)
@@ -124,7 +124,9 @@ typedef struct ddcci_info {
 
 /*
  * Probe connected DRM connectors, then I2C adapters that DRM does not own.
- * SMBus adapters and disconnected DRM ports are not probed.
+ * Disconnected DRM ports are not probed. Neither are adapters that cannot
+ * carry a display: SMBus-only controllers, sensor and power-management
+ * buses, and anything whose PCI parent is not a display controller.
  * Results are sorted by I2C bus number; entries with no bus come last.
  * On success *list is NULL when *count is 0. Free with ddcci_free_info_list().
  * This reads each panel's capabilities string, so it is the slow call.
@@ -136,6 +138,9 @@ bool ddcci_info_has_vcp(const ddcci_info *info, uint8_t opcode);
 
 /* ---------- open / close ---------- */
 
+/* *out is NULL after a failed open. An adapter without plain I2C transfers
+ * (SMBus-only) is refused with DDCCI_ERR_NO_DEVICE. ddcci_open_path() takes
+ * any name for an i2c-dev node, including a udev symlink. */
 ddcci_status_t ddcci_open(int bus, ddcci_display **out);
 ddcci_status_t ddcci_open_path(const char *dev_path, ddcci_display **out);
 
@@ -157,8 +162,8 @@ void ddcci_close(ddcci_display *d);
  */
 ddcci_status_t ddcci_query(ddcci_display *d, ddcci_info *info);
 
-/* True only if slave 0x37 answered a DDC/CI frame. A bus timeout is not cached.
- */
+/* True only if slave 0x37 answered a DDC/CI frame. A NACK is retried once
+ * before it is remembered as "no DDC/CI"; a bus timeout is never cached. */
 bool ddcci_has_ddc(ddcci_display *d);
 
 /*
@@ -175,7 +180,8 @@ ddcci_status_t ddcci_get_vcp(ddcci_display *d, uint8_t opcode,
                              ddcci_feature *out);
 
 /* Write a VCP value. Returns after the I2C write; the mandatory settle
- * delay is applied before the next command on this handle, not here. */
+ * delay is applied before the next command on this handle, not here.
+ * A write the bus rejected (busy, timeout, I/O error) is retried. */
 ddcci_status_t ddcci_set_vcp(ddcci_display *d, uint8_t opcode, uint16_t value);
 
 /* DDC/CI Save Current Settings (command 0x0C, no payload). Many panels drop
@@ -187,14 +193,15 @@ ddcci_status_t ddcci_save_settings(ddcci_display *d);
  * the 1998 spec ceilings, then trimmed per panel). Useful range is about
  * 0.2 to 4. 0.1 and 8.0 are the clamps; NaN and non-positive values are
  * ignored. The same knob is the environment variable
- * DDCCI_SLEEP_MULTIPLIER, read when the handle is opened.
+ * DDCCI_SLEEP_MULTIPLIER, read when the handle is opened. It is a plain
+ * decimal such as "0.5" or "2" ("0,5" also works), whatever the locale.
  */
 void ddcci_set_sleep_scale(ddcci_display *d, double scale);
 
 /*
  * Raw capabilities string, NUL-terminated. Caller frees *ascii with free().
  * A transient failure can be retried; a panel with no capabilities string
- * is remembered for the life of the handle.
+ * is remembered for the life of the handle. *ascii is NULL on failure.
  */
 ddcci_status_t ddcci_get_capabilities(ddcci_display *d, char **ascii,
                                       size_t *len);

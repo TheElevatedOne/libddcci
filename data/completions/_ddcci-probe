@@ -1,0 +1,41 @@
+#compdef ddcci-probe
+
+_ddcci_probe_buses() {
+    local -a buses
+    buses=(/dev/i2c-*(N))
+    buses=(${buses#/dev/i2c-})
+    _describe -t buses 'I2C bus' buses
+}
+
+_ddcci_probe_connectors() {
+    local -a names
+    local d
+    for d in /sys/class/drm/card*-*(N); do
+        [[ -e $d/status ]] && names+=(${${d:t}#card<->-})
+    done
+    _describe -t connectors 'DRM connector' names
+}
+
+_ddcci_probe_features() {
+    local -a feats
+    feats=(
+        'brightness:VCP 0x10, else 0x13, else 0x6B'
+        'contrast:VCP 0x12'
+        '0x10:luminance'
+        '0x12:contrast'
+        '0x13:backlight'
+        '0x6B:backlight level, white'
+    )
+    _describe -t features 'feature' feats
+}
+
+_arguments -s \
+    '(--connector)--bus[use /dev/i2c-N]:bus:_ddcci_probe_buses' \
+    '(--bus)--connector[DRM connector name]:connector:_ddcci_probe_connectors' \
+    '*--get[read a feature]:feature:_ddcci_probe_features' \
+    '*--set[write a feature]:feature:_ddcci_probe_features:value (0-65535):' \
+    '--save[send Save Current Settings after the writes]' \
+    '--caps[print the raw capabilities string]' \
+    '--sleep-scale[wait multiplier, 0.1 to 8]:multiplier:(0.5 1 2 4)' \
+    '(- *)'{-h,--help}'[show help]' \
+    '(- *)--version[show version]'

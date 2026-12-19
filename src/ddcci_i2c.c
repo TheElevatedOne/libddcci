@@ -7,15 +7,22 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
-int ddcci_i2c_open(const char *path, int *err_out)
+#define DDCCI_I2C_DEV_MAJOR 89u /* i2c-dev character devices; minor = adapter */
+
+int ddcci_i2c_open(const char *path, int *err_out, int *bus_out)
 {
     int fd;
     unsigned long funcs = 0;
+    struct stat sb;
 
     if (err_out)
         *err_out = 0;
+    if (bus_out)
+        *bus_out = -1;
     if (!path) {
         if (err_out)
             *err_out = EINVAL;
@@ -40,6 +47,20 @@ int ddcci_i2c_open(const char *path, int *err_out)
             *err_out = e;
         return -1;
     }
+    /* DDC/CI needs plain I2C transfers. An adapter without them is an
+     * SMBus-only controller (memory SPD, motherboard sensors): no monitor
+     * is behind it, and a stray write to 0x37 there is not harmless. */
+    if ((funcs & I2C_FUNC_I2C) == 0) {
+        close(fd);
+        if (err_out)
+            *err_out = EOPNOTSUPP;
+        return -1;
+    }
+    /* The node may be reached through any name (udev symlink); the device
+     * number is what identifies the adapter. */
+    if (bus_out && fstat(fd, &sb) == 0 && S_ISCHR(sb.st_mode) &&
+        major(sb.st_rdev) == DDCCI_I2C_DEV_MAJOR)
+        *bus_out = (int)minor(sb.st_rdev);
     return fd;
 }
 
@@ -70,13 +91,29 @@ static bool rdwr_is_unsupported(int err)
 
 /* ---------- locking ---------- */
 
+/* Exclusive flock with a deadline. A plain blocking flock() would hang the
+ * caller for as long as another program (ddcutil keeps the lock while a
+ * display is open) sits on the node. */
 static ddcci_status_t bus_lock(int fd)
 {
-    while (flock(fd, LOCK_EX) != 0) {
-        if (errno != EINTR)
+    long long deadline = 0;
+
+    for (;;) {
+        long long now;
+
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+            return DDCCI_OK;
+        if (errno == EINTR)
+            continue;
+        if (errno != EWOULDBLOCK)
+            return DDCCI_ERR_IO;
+        now = ddcci_mono_ms();
+        if (deadline == 0)
+            deadline = now + (long long)DDCCI_LOCK_WAIT_MS;
+        else if (now == 0 || now >= deadline)
             return DDCCI_ERR_BUSY;
+        ddcci_sleep_ms(DDCCI_LOCK_POLL_MS);
     }
-    return DDCCI_OK;
 }
 
 static void bus_unlock(int fd)
@@ -320,23 +357,44 @@ static void note_ddc_ok(struct ddcci_display *d)
 
 /* ---------- transactions ---------- */
 
+/* How many address NACKs end a command. A panel that has answered before is
+ * only busy (standby, input switch, still settling after another process's
+ * write) and gets every retry. One that never answered gets
+ * DDCCI_NACK_TRIES before "no DDC/CI" is cached, so a port with no DDC
+ * slave stays cheap to rule out. */
+static int nack_limit(const struct ddcci_display *d)
+{
+    return d->ddc_ok ? DDCCI_RETRY_MAX : DDCCI_NACK_TRIES;
+}
+
+/* Set VCP and Save are idempotent, so a write the bus rejected is sent again. */
 static ddcci_status_t transact_write_only(struct ddcci_display *d,
                                           const uint8_t *w, size_t wn,
                                           ddcci_kind kind)
 {
     unsigned gap = kind == DDCCI_KIND_SAVE ? DDCCI_SAVE_GAP_MS : DDCCI_SET_GAP_MS;
-    ddcci_status_t st;
+    ddcci_status_t st = DDCCI_ERR_IO;
+    int tries, nacks = 0;
 
-    st = bus_lock(d->fd);
-    if (st != DDCCI_OK)
-        return st;
-    st = i2c_write(d, DDCCI_ADDR_DDC, w, wn);
-    bus_unlock(d->fd);
+    for (tries = 0; tries < DDCCI_RETRY_MAX; tries++) {
+        if (tries > 0)
+            ddcci_sleep_ms(ddcci_scale_ms(d, DDCCI_REPLY_GAP_MS));
 
-    if (st == DDCCI_OK) {
-        note_ddc_ok(d);
-        schedule_gap(d, ddcci_mono_ms(), gap);
-        return DDCCI_OK;
+        st = bus_lock(d->fd);
+        if (st != DDCCI_OK)
+            return st;
+        st = i2c_write(d, DDCCI_ADDR_DDC, w, wn);
+        bus_unlock(d->fd);
+
+        if (st == DDCCI_OK) {
+            note_ddc_ok(d);
+            schedule_gap(d, ddcci_mono_ms(), gap);
+            return DDCCI_OK;
+        }
+        if (st == DDCCI_ERR_INVALID_ARG)
+            return st;
+        if (st == DDCCI_ERR_NO_DEVICE && ++nacks >= nack_limit(d))
+            break;
     }
     if (st == DDCCI_ERR_NO_DEVICE) {
         note_no_ddc(d);
@@ -433,7 +491,9 @@ ddcci_status_t ddcci_transact(struct ddcci_display *d, const uint8_t *w, size_t 
 {
     ddcci_status_t st = DDCCI_ERR_IO;
     bool grew = false;
-    int tries = 0;
+    bool write_nack = false;  /* the last attempt ended in an address NACK */
+    bool reply_failed = false; /* the last attempt wrote, then got no frame */
+    int tries = 0, nacks = 0;
 
     if (!d || d->fd < 0 || !w || wn == 0 || wn > DDCCI_PACKET_MAX)
         return DDCCI_ERR_INVALID_ARG;
@@ -458,9 +518,15 @@ ddcci_status_t ddcci_transact(struct ddcci_display *d, const uint8_t *w, size_t 
         read_outcome out;
 
         if (tries > 0) {
-            adapt_failure(d, kind);
-            ddcci_sleep_ms(ddcci_scale_ms(d, DDCCI_NULL_STEP_MS));
+            /* Only a missing reply says the wait was too short. A write the
+             * bus rejected says nothing about the panel's timing. */
+            if (reply_failed)
+                adapt_failure(d, kind);
+            ddcci_sleep_ms(ddcci_scale_ms(d, write_nack ? DDCCI_REPLY_GAP_MS
+                                                        : DDCCI_NULL_STEP_MS));
         }
+        write_nack = false;
+        reply_failed = false;
 
         st = bus_lock(d->fd);
         if (st != DDCCI_OK)
@@ -469,11 +535,14 @@ ddcci_status_t ddcci_transact(struct ddcci_display *d, const uint8_t *w, size_t 
         st = i2c_write(d, DDCCI_ADDR_DDC, w, wn);
         if (st != DDCCI_OK) {
             bus_unlock(d->fd);
-            if (st == DDCCI_ERR_NO_DEVICE) {
-                note_no_ddc(d);
-                return DDCCI_ERR_NO_DDC;
-            }
+            if (st == DDCCI_ERR_INVALID_ARG)
+                return st;
             tries++;
+            if (st == DDCCI_ERR_NO_DEVICE) {
+                write_nack = true;
+                if (++nacks >= nack_limit(d))
+                    break;
+            }
             continue;
         }
 
@@ -481,11 +550,23 @@ ddcci_status_t ddcci_transact(struct ddcci_display *d, const uint8_t *w, size_t 
         out = read_reply(d, kind, t_write, r, rcap, &read_n, rgot, &grew, &st);
         bus_unlock(d->fd);
 
-        if (out == READ_GROW)
-            continue; /* rewrite once with a buffer large enough for the length byte */
+        if (out == READ_GROW) {
+            /* Rewrite once with a buffer large enough for the length byte.
+             * The abandoned request still needs its gap before the next. */
+            if (t_write > 0)
+                sleep_until(t_write + (long long)ddcci_scale_ms(d, DDCCI_REPLY_GAP_MS));
+            else
+                ddcci_sleep_ms(ddcci_scale_ms(d, DDCCI_REPLY_GAP_MS));
+            continue;
+        }
         if (st == DDCCI_OK)
             return DDCCI_OK;
+        reply_failed = true;
         tries++;
+    }
+    if (write_nack) {
+        note_no_ddc(d);
+        return DDCCI_ERR_NO_DDC;
     }
     return st;
 }

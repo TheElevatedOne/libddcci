@@ -583,8 +583,13 @@ int main(int argc, char **argv)
             continue;
         }
         if (strcmp(argv[i], "--get") == 0) {
-            if (nget >= MAX_OPS || parse_feature(argv[++i], &gets[nget].named, &gets[nget].op) != 0) {
-                fprintf(stderr, "ddcci-probe: bad --get (brightness, contrast, or 0xNN)\n");
+            if (nget >= MAX_OPS) {
+                fprintf(stderr, "ddcci-probe: at most %d --get per run\n", MAX_OPS);
+                return 2;
+            }
+            if (parse_feature(argv[++i], &gets[nget].named, &gets[nget].op) != 0) {
+                fprintf(stderr, "ddcci-probe: bad --get '%s' (brightness, contrast, or 0xNN)\n",
+                        argv[i]);
                 return 2;
             }
             nget++;
@@ -593,10 +598,15 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--set") == 0) {
             unsigned value;
 
-            if (nset >= MAX_OPS ||
-                parse_feature(argv[i + 1], &sets[nset].named, &sets[nset].op) != 0 ||
+            if (nset >= MAX_OPS) {
+                fprintf(stderr, "ddcci-probe: at most %d --set per run\n", MAX_OPS);
+                return 2;
+            }
+            if (parse_feature(argv[i + 1], &sets[nset].named, &sets[nset].op) != 0 ||
                 parse_u16(argv[i + 2], &value) != 0) {
-                fprintf(stderr, "ddcci-probe: bad --set (brightness|contrast|0xNN value)\n");
+                fprintf(stderr,
+                        "ddcci-probe: bad --set '%s %s' (brightness|contrast|0xNN, then 0..65535)\n",
+                        argv[i + 1], argv[i + 2]);
                 return 2;
             }
             sets[nset].value = value;

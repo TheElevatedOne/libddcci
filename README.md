@@ -61,9 +61,14 @@ make install PREFIX=/usr/local
 sudo ldconfig   # if the dynamic linker does not already search /usr/local/lib
 ```
 
-Useful make variables: `PREFIX`, `DESTDIR`, `LIBDIR`, `CC`, `CFLAGS`, `LDFLAGS`.
-`make WERROR=1` turns warnings into errors. `make uninstall` removes what
-`install` wrote. The shared library soname is `libddcci.so.1`.
+Useful make variables: `PREFIX`, `DESTDIR`, `LIBDIR`, `DATADIR`, `CC`,
+`CFLAGS`, `LDFLAGS`. `make WERROR=1` turns warnings into errors.
+`make uninstall` removes what `install` wrote. The shared library soname is
+`libddcci.so.1`.
+
+`make install` also installs bash, zsh and fish completions for `ddcci-probe`
+under `DATADIR` (`bash-completion/completions`, `zsh/site-functions`,
+`fish/vendor_completions.d`).
 
 ```sh
 gcc -o app app.c $(pkg-config --cflags --libs libddcci)
@@ -157,8 +162,10 @@ ddcci_free_info_list(list);
 A handle is not safe to share across threads. Two handles may be used at the
 same time only on different I2C buses. Each transaction takes an exclusive
 `flock` on the device node so a write and its reply cannot be interleaved
-with another process. Do not poke the same bus from a second handle, or from
-another program that does not lock, during a call.
+with another process. If another program keeps that lock (ddcutil holds it
+while a display is open), the call gives up after 5 seconds with
+`DDCCI_ERR_BUSY` instead of hanging. Do not poke the same bus from a second
+handle, or from another program that does not lock, during a call.
 
 ### API
 
@@ -168,7 +175,7 @@ another program that does not lock, during a call.
 | `ddcci_open` / `ddcci_open_path` / `ddcci_open_connector` | Open one bus. The connector form does not scan other displays |
 | `ddcci_close` | Close and free. NULL is safe |
 | `ddcci_query` | Cached snapshot; refreshes currents after a set |
-| `ddcci_has_ddc` | Slave `0x37` answered a real DDC/CI frame. A timeout is not cached |
+| `ddcci_has_ddc` | Slave `0x37` answered a real DDC/CI frame. A NACK is retried once before it is cached; a timeout never is |
 | `ddcci_find_brightness` / `ddcci_find_contrast` | Resolve the opcode and read the live value |
 | `ddcci_get_vcp` / `ddcci_set_vcp` | Any opcode |
 | `ddcci_save_settings` | DDC/CI command `0x0C` (Save Current Settings) |
@@ -191,6 +198,14 @@ means the slave NACKed or never answered a DDC frame. `DDCCI_ERR_UNSUPPORTED`
 means the panel replied that this VCP does not exist. `DDCCI_ERR_TIMEOUT` means
 the panel kept sending the DDC null message ("not ready") or never produced a
 checksummed frame. A null message is not reported as unsupported.
+`DDCCI_ERR_NO_DEVICE` from an open means the node is missing, is not an
+i2c-dev device, or is an SMBus-only adapter. A failed open leaves `*out` NULL.
+
+A NACK from a panel that has already answered on this handle is treated as
+"busy" (standby, input switch, another process's write still settling) and
+the command is retried. A panel that has never answered gets one retry before
+the handle remembers it as having no DDC/CI. `ddcci_set_vcp()` and
+`ddcci_save_settings()` resend a write the bus rejected.
 
 ## Why it is still not instant
 
@@ -214,11 +229,14 @@ What the library does about that:
 - `DDCCI_SLEEP_MULTIPLIER` (or `ddcci_set_sleep_scale()`) scales every wait.
   `1` is the default. `0.5` is worth trying on a panel you know is quick;
   `2` or more is for a panel that corrupts replies. The clamp is 0.1 to 8.
+  The variable is a plain decimal (`0.5`, `0,5`, `2`) and is read the same
+  way in every locale.
 - Brightness and contrast resolution does not read capabilities unless every
   candidate opcode answers "unsupported".
 - Discovery reads EDID from sysfs when the DRM connector already has it, and
-  it does not open I2C buses that belong to disconnected DRM outputs. SMBus
-  adapters are skipped; probing them can disturb motherboard sensors.
+  it does not open I2C buses that belong to disconnected DRM outputs. Buses
+  that cannot hold a monitor are skipped; probing them can disturb memory
+  SPD chips, motherboard sensors, and power controllers.
 - EDID over I2C, when sysfs does not have it, is a repeated-start write of the
   offset plus a read, in 16-byte chunks. A separate write and a separate read
   drops the EEPROM's address pointer on a lot of adapters. The chunk shrinks
@@ -272,8 +290,12 @@ I2C map on the DDC link: `0x50` EDID EEPROM, `0x37` DDC/CI.
    and VGA keep the symlink. The adapter that loses is not opened again.
 4. Open the chosen node, probe DDC/CI, and read capabilities.
 5. Adapters DRM does not reference are scanned too. Skipped without an open:
-   SMBus (motherboard sensors), AMD "i2c bit bus OEM" adapters, disconnected
-   DRM ports, and the adapter a connector already named but did not select.
+   SMBus (memory SPD, motherboard sensors), AMD "i2c bit bus OEM" and
+   "AMDGPU SMU" adapters, Synopsys DesignWare controllers (touchpads,
+   sensors), any adapter whose PCI parent is not a display controller or a
+   docking station, disconnected DRM ports, and the adapter a connector
+   already named but did not select. An adapter with no plain I2C transfers
+   (SMBus-only) is refused by `ddcci_open()` as well.
 
 `ddcci_find_displays()` returns the list sorted by bus number.
 
@@ -288,6 +310,10 @@ sysfs without the device node.
 
 **`DDCCI_ERR_IO` on open.** Permissions. Group `i2c`, or root. The header
 files being installed does not grant access to the device.
+
+**`DDCCI_ERR_BUSY`.** Another program held the bus lock for more than
+5 seconds, or the adapter itself reported busy. Close the other DDC tool or
+try again.
 
 **EDID is fine, DDC/CI is not.** Normal for laptop panels. The library reports
 `ddc_supported = false` and still returns the EDID from sysfs.
@@ -323,6 +349,7 @@ src/ddcci_i2c.c           I2C_RDWR, flock, adaptive waits, chunked EDID
 src/ddcci_enum.c          DRM + leftover /dev/i2c-* discovery
 src/libddcci.map          shared-library symbol versions
 examples/ddcci-probe.c    command-line tool
+data/completions/         bash, zsh and fish completions for ddcci-probe
 tests/test_ddcci.c        protocol, EDID, capabilities, and random-input tests
 tests/fuzz_parse.c        libFuzzer target for the parsers
 ```

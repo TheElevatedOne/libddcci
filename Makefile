@@ -4,7 +4,8 @@
 #   make test       unit tests and a link check (no monitor, no root)
 #   make asan       unit tests under AddressSanitizer + UBSan
 #   make fuzz       libFuzzer target for the parsers (needs clang)
-#   make install    install under PREFIX (default /usr/local)
+#   make install    install under PREFIX (default /usr/local), with the
+#                   bash, zsh and fish completions for ddcci-probe
 #   make uninstall
 #
 #   make PREFIX=/usr install
@@ -21,7 +22,11 @@ PREFIX       ?= /usr/local
 LIBDIR       ?= $(PREFIX)/lib
 INCLUDEDIR   ?= $(PREFIX)/include
 BINDIR       ?= $(PREFIX)/bin
+DATADIR      ?= $(PREFIX)/share
 PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
+BASHCOMPDIR  ?= $(DATADIR)/bash-completion/completions
+ZSHCOMPDIR   ?= $(DATADIR)/zsh/site-functions
+FISHCOMPDIR  ?= $(DATADIR)/fish/vendor_completions.d
 DESTDIR      ?=
 
 VERSION := 0.4.0
@@ -56,7 +61,7 @@ all: build/libddcci.a build/libddcci.so.$(VERSION) build/ddcci-probe build/libdd
 
 help:
 	@echo "targets:   all test check asan fuzz probe install uninstall clean"
-	@echo "variables: PREFIX DESTDIR CC CFLAGS LDFLAGS WERROR=1"
+	@echo "variables: PREFIX DESTDIR LIBDIR DATADIR CC CFLAGS LDFLAGS WERROR=1"
 	@echo "version:   $(VERSION)"
 
 build:
@@ -160,6 +165,14 @@ install: all
 	ln -sfn libddcci.so.$(SOMAJOR) $(DESTDIR)$(LIBDIR)/libddcci.so
 	$(INSTALL) -m 755 build/ddcci-probe $(DESTDIR)$(BINDIR)/ddcci-probe
 	$(INSTALL) -m 644 build/libddcci.pc $(DESTDIR)$(PKGCONFIGDIR)/libddcci.pc
+	$(INSTALL) -d $(DESTDIR)$(BASHCOMPDIR) $(DESTDIR)$(ZSHCOMPDIR) \
+		$(DESTDIR)$(FISHCOMPDIR)
+	$(INSTALL) -m 644 data/completions/ddcci-probe.bash \
+		$(DESTDIR)$(BASHCOMPDIR)/ddcci-probe
+	$(INSTALL) -m 644 data/completions/_ddcci-probe \
+		$(DESTDIR)$(ZSHCOMPDIR)/_ddcci-probe
+	$(INSTALL) -m 644 data/completions/ddcci-probe.fish \
+		$(DESTDIR)$(FISHCOMPDIR)/ddcci-probe.fish
 
 uninstall:
 	rm -f $(DESTDIR)$(LIBDIR)/libddcci.so.$(VERSION) \
@@ -168,7 +181,10 @@ uninstall:
 		$(DESTDIR)$(LIBDIR)/libddcci.a \
 		$(DESTDIR)$(INCLUDEDIR)/ddcci.h \
 		$(DESTDIR)$(BINDIR)/ddcci-probe \
-		$(DESTDIR)$(PKGCONFIGDIR)/libddcci.pc
+		$(DESTDIR)$(PKGCONFIGDIR)/libddcci.pc \
+		$(DESTDIR)$(BASHCOMPDIR)/ddcci-probe \
+		$(DESTDIR)$(ZSHCOMPDIR)/_ddcci-probe \
+		$(DESTDIR)$(FISHCOMPDIR)/ddcci-probe.fish
 
 clean:
 	rm -rf build

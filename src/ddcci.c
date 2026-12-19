@@ -40,16 +40,19 @@ static ddcci_display *display_new(void)
 static ddcci_status_t display_open_path(ddcci_display *d, const char *path)
 {
     int err = 0;
+    int bus = -1;
 
     if (!ddcci_strlcpy(d->path, path, sizeof(d->path)))
         return DDCCI_ERR_INVALID_ARG;
-    d->fd = ddcci_i2c_open(path, &err);
+    d->fd = ddcci_i2c_open(path, &err, &bus);
     if (d->fd < 0) {
-        if (err == ENOENT || err == ENXIO || err == ENODEV || err == ENOTTY)
+        /* ENOTTY: not an i2c-dev node. EOPNOTSUPP: SMBus-only adapter. */
+        if (err == ENOENT || err == ENXIO || err == ENODEV || err == ENOTTY ||
+            err == EOPNOTSUPP)
             return DDCCI_ERR_NO_DEVICE;
         return DDCCI_ERR_IO;
     }
-    d->bus = ddcci_bus_from_devnode(path);
+    d->bus = bus >= 0 ? bus : ddcci_bus_from_devnode(path);
     ddcci_note_identity(d);
     return DDCCI_OK;
 }
@@ -68,6 +71,8 @@ ddcci_status_t ddcci_open(int bus, ddcci_display **out)
 {
     char path[64];
 
+    if (out)
+        *out = NULL;
     if (bus < 0 || !out)
         return DDCCI_ERR_INVALID_ARG;
     snprintf(path, sizeof(path), "/dev/i2c-%d", bus);
@@ -79,6 +84,8 @@ ddcci_status_t ddcci_open_path(const char *dev_path, ddcci_display **out)
     ddcci_display *d;
     ddcci_status_t st;
 
+    if (out)
+        *out = NULL;
     if (!dev_path || !dev_path[0] || !out)
         return DDCCI_ERR_INVALID_ARG;
 
@@ -101,6 +108,8 @@ ddcci_status_t ddcci_open_connector(const char *drm_connector, ddcci_display **o
     ddcci_status_t st;
     int bus;
 
+    if (out)
+        *out = NULL;
     if (!drm_connector || !drm_connector[0] || !out)
         return DDCCI_ERR_INVALID_ARG;
 
@@ -179,7 +188,10 @@ static ddcci_status_t probe_ops(ddcci_display *d, ddcci_feature *slot,
             *known = true;
             return DDCCI_OK;
         }
-        if (st == DDCCI_ERR_NO_DDC || st == DDCCI_ERR_NO_DEVICE) {
+        /* Only an address NACK on the write is "no DDC/CI". A read that
+         * failed after the slave took the request falls through as a bus
+         * error, which is not cached. */
+        if (st == DDCCI_ERR_NO_DDC) {
             *known = true;
             return DDCCI_ERR_NO_DDC;
         }
@@ -369,6 +381,13 @@ static ddcci_status_t load_info(ddcci_display *d)
             d->brightness_fresh = true;
             return finish_without_ddc(d);
         }
+        /* The slave took the request and then refused the read. Report the
+         * identity and EDID without DDC/CI, and look again on the next
+         * query instead of remembering it. */
+        if (st == DDCCI_ERR_NO_DEVICE) {
+            d->info.ddc_supported = false;
+            return DDCCI_OK;
+        }
         if (st != DDCCI_OK && st != DDCCI_ERR_UNSUPPORTED)
             return st;
         d->brightness_fresh = true;
@@ -410,18 +429,33 @@ static ddcci_status_t load_info(ddcci_display *d)
 ddcci_status_t ddcci_query(ddcci_display *d, ddcci_info *info)
 {
     ddcci_status_t st;
+    bool cached;
 
     if (!d || !info)
         return DDCCI_ERR_INVALID_ARG;
+    cached = d->info_loaded;
     st = load_info(d);
     if (st != DDCCI_OK)
         return st;
 
-    /* Snapshot stays cached, except currents invalidated by ddcci_set_vcp(). */
-    if (d->info.ddc_supported && d->brightness_known && !d->brightness_fresh)
-        (void)refresh_slot(d, &d->info.brightness, &d->brightness_fresh);
-    if (d->info.ddc_supported && d->contrast_known && !d->contrast_fresh)
-        (void)refresh_slot(d, &d->info.contrast, &d->contrast_fresh);
+    if (cached && d->info.ddc_supported) {
+        /* What a transient failure left out of the first snapshot is tried
+         * again here, once per query, instead of staying empty for the life
+         * of the handle. */
+        if (d->caps_retryable && note_caps(d) == DDCCI_ERR_NOMEM)
+            return DDCCI_ERR_NOMEM;
+        if (!d->contrast_known &&
+            probe_ops(d, &d->info.contrast, CON_OPS, DDCCI_ARRAY_SIZE(CON_OPS),
+                      &d->contrast_known) == DDCCI_OK)
+            d->contrast_fresh = true;
+
+        /* The rest stays cached, except currents invalidated by
+         * ddcci_set_vcp(). */
+        if (d->brightness_known && !d->brightness_fresh)
+            (void)refresh_slot(d, &d->info.brightness, &d->brightness_fresh);
+        if (d->contrast_known && !d->contrast_fresh)
+            (void)refresh_slot(d, &d->info.contrast, &d->contrast_fresh);
+    }
 
     *info = d->info;
     return DDCCI_OK;
@@ -600,6 +634,10 @@ ddcci_status_t ddcci_get_capabilities(ddcci_display *d, char **ascii, size_t *le
     ddcci_status_t st;
     char *copy;
 
+    if (ascii)
+        *ascii = NULL;
+    if (len)
+        *len = 0;
     if (!d || !ascii)
         return DDCCI_ERR_INVALID_ARG;
 

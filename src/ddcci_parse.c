@@ -90,7 +90,8 @@ bool ddcci_parse_uint(const char *s, unsigned long max, unsigned long *out,
     for (; ascii_is_digit(*s); s++) {
         unsigned long digit = (unsigned long)(*s - '0');
 
-        if (v > (max - digit) / 10ul)
+        /* digit > max would wrap the subtraction below. */
+        if (digit > max || v > (max - digit) / 10ul)
             return false;
         v = v * 10ul + digit;
     }
@@ -122,6 +123,36 @@ bool ddcci_ascii_icontains(const char *hay, const char *needle)
     return false;
 }
 
+bool ddcci_parse_decimal(const char *s, double *out)
+{
+    double v = 0.0, place = 0.1;
+    bool digits = false;
+
+    if (!s || !out)
+        return false;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    for (; ascii_is_digit(*s); s++) {
+        digits = true;
+        /* Far above any clamp already; stop before the double loses digits. */
+        if (v < 1e9)
+            v = v * 10.0 + (double)(*s - '0');
+    }
+    if (*s == '.' || *s == ',') {
+        for (s++; ascii_is_digit(*s); s++) {
+            digits = true;
+            v += (double)(*s - '0') * place;
+            place /= 10.0;
+        }
+    }
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')
+        s++;
+    if (!digits || *s)
+        return false;
+    *out = v;
+    return true;
+}
+
 /* ---------- sleep scale ---------- */
 
 bool ddcci_scale_from_double(double x, unsigned *num)
@@ -140,16 +171,13 @@ bool ddcci_scale_from_double(double x, unsigned *num)
 unsigned ddcci_default_scale_num(void)
 {
     const char *env = getenv("DDCCI_SLEEP_MULTIPLIER");
-    char *end = NULL;
     unsigned num = DDCCI_SCALE_DEFAULT;
     double x;
 
-    if (!env || !env[0])
+    /* Not strtod(): in a process that called setlocale() with a comma
+     * locale, strtod("0.5") stops at the dot and yields 0. */
+    if (!env || !ddcci_parse_decimal(env, &x))
         return num;
-    errno = 0;
-    x = strtod(env, &end);
-    if (end == env || errno == ERANGE)
-        return DDCCI_SCALE_DEFAULT;
     (void)ddcci_scale_from_double(x, &num);
     return num;
 }
@@ -401,6 +429,11 @@ ddcci_status_t ddcci_caps_append(char **buf, size_t *len, size_t *cap,
         return DDCCI_ERR_INVALID_ARG;
     if (*len > DDCCI_CAPS_MAX || (*buf && *len >= *cap))
         return DDCCI_ERR_INVALID_ARG;
+    /* No buffer yet: there is nothing to keep, whatever the caller passed. */
+    if (!*buf) {
+        *len = 0;
+        *cap = 0;
+    }
 
     nul = dlen ? memchr(data, 0, dlen) : NULL;
     use = nul ? (size_t)(nul - data) : dlen;

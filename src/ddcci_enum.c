@@ -142,6 +142,85 @@ static void fill_adapter_name(int bus, char *dst, size_t n)
     }
 }
 
+bool ddcci_adapter_name_ignorable(const char *name)
+{
+    /* SMBus is memory SPD and motherboard sensors. "bit bus OEM" is an AMD
+     * display engine bus with no connector behind it; "AMDGPU SMU" is the
+     * card's power-management bus. DesignWare controllers carry touchpads
+     * and sensors; i2cdsi is the Raspberry Pi DSI panel bus. */
+    static const char *const words[] = {
+        "smbus", "bit bus oem", "amdgpu smu", "synopsys designware", "i2cdsi",
+    };
+    size_t i;
+
+    if (!name)
+        return false;
+    for (i = 0; i < DDCCI_ARRAY_SIZE(words); i++) {
+        if (ddcci_ascii_icontains(name, words[i]))
+            return true;
+    }
+    return false;
+}
+
+bool ddcci_pci_class_may_carry_ddc(const char *pci_class)
+{
+    const char *p = pci_class;
+    unsigned long v = 0;
+    int digits = 0;
+
+    if (!p || !p[0])
+        return true;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    for (; *p; p++, digits++) {
+        unsigned long nib;
+
+        if (*p >= '0' && *p <= '9')
+            nib = (unsigned long)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f')
+            nib = (unsigned long)(*p - 'a') + 10ul;
+        else if (*p >= 'A' && *p <= 'F')
+            nib = (unsigned long)(*p - 'A') + 10ul;
+        else
+            return true;
+        if (digits >= 6)
+            return true;
+        v = (v << 4) | nib;
+    }
+    /* Not the six-digit class/subclass/prog-if form: do not guess. */
+    if (digits != 6)
+        return true;
+    /* 0x03 display controller, 0x0a docking station. */
+    return (v >> 16) == 0x03ul || (v >> 16) == 0x0aul;
+}
+
+/* True unless sysfs shows the adapter hanging off a PCI device that is not
+ * a display controller (USB, audio, serial-bus and sensor hubs). */
+static bool adapter_may_carry_ddc(int bus)
+{
+    char link[128];
+    char real[PATH_MAX];
+    char *slash;
+
+    if (!fmt_path(link, sizeof(link), "/sys/bus/i2c/devices/i2c-%d", bus) ||
+        !realpath(link, real))
+        return true;
+    /* Walk up from the adapter to the nearest ancestor with a "class"
+     * attribute; that is its PCI device. */
+    while ((slash = strrchr(real, '/')) != NULL && slash != real) {
+        char path[PATH_MAX];
+        char cls[32];
+
+        *slash = '\0';
+        if (strcmp(real, "/sys/devices") == 0 || strcmp(real, "/sys") == 0)
+            break;
+        if (fmt_path(path, sizeof(path), "%s/class", real) &&
+            read_text(path, cls, sizeof(cls)) > 0)
+            return ddcci_pci_class_may_carry_ddc(cls);
+    }
+    return true;
+}
+
 /* "card0-DP-1" → "DP-1". A name without a card prefix is kept as is. */
 static void connector_short(const char *sysname, char *dst, size_t n)
 {
@@ -724,10 +803,9 @@ static ddcci_status_t scan_i2c_fallback(info_vec *v, const bus_set *drm_buses)
         info.bus = bus;
         fmt_path(info.path, sizeof(info.path), "/dev/i2c-%d", bus);
         fill_adapter_name(bus, info.adapter_name, sizeof(info.adapter_name));
-        /* SMBus is motherboard sensors. "bit bus OEM" is an AMD display
-         * engine bus with no connector behind it. */
-        if (ddcci_ascii_icontains(info.adapter_name, "smbus") ||
-            ddcci_ascii_icontains(info.adapter_name, "bit bus oem"))
+        /* Nothing is written to a bus that cannot have a monitor on it. */
+        if (ddcci_adapter_name_ignorable(info.adapter_name) ||
+            !adapter_may_carry_ddc(bus))
             continue;
 
         st = probe_bus(&info);

@@ -38,6 +38,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     str[size] = '\0';
     ddcci_info_reset(&info);
     (void)ddcci_parse_capabilities(str, &info);
+    {
+        double x = 0.0;
+        unsigned long v = 0;
+
+        (void)ddcci_parse_decimal(str, &x);
+        (void)ddcci_parse_uint(str, size & 0xFFu, &v, NULL);
+    }
     free(str);
 
     /* The input as a stream of fragments: [offset hi, offset lo, len, bytes]. */

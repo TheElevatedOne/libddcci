@@ -40,6 +40,9 @@
 #define DDCCI_SAVE_GAP_MS     200u
 #define DDCCI_EDID_GAP_MS     20u
 #define DDCCI_RETRY_MAX       3
+#define DDCCI_NACK_TRIES      2     /* address NACKs before "no DDC/CI" is cached */
+#define DDCCI_LOCK_WAIT_MS    5000u /* longest wait for another process's flock */
+#define DDCCI_LOCK_POLL_MS    2u
 #define DDCCI_READ_SPIN_MAX   8
 
 /* Sleep scale, in hundredths. */
@@ -115,8 +118,11 @@ bool ddcci_parse_uint(const char *s, unsigned long max, unsigned long *out,
 bool ddcci_ascii_icontains(const char *hay, const char *needle);
 
 /* Clamp a user-supplied multiplier to hundredths. Returns false (and leaves
- * *num alone) for NaN, infinities, and values <= 0. */
+ * *num alone) for NaN and values <= 0. +infinity clamps to the maximum. */
 bool ddcci_scale_from_double(double x, unsigned *num);
+/* Plain decimal ("2", "0.5", "0,5", ".25"), blanks allowed around it. No
+ * sign, no exponent, and no dependence on the process locale. */
+bool ddcci_parse_decimal(const char *s, double *out);
 unsigned ddcci_default_scale_num(void);
 unsigned ddcci_scale_ms(const struct ddcci_display *d, unsigned base_ms);
 
@@ -179,7 +185,9 @@ void ddcci_add_vcp(ddcci_info *info, uint8_t opcode);
 
 /* ---------- I2C (ddcci_i2c.c) ---------- */
 
-int ddcci_i2c_open(const char *path, int *err_out);
+/* Opens an i2c-dev node. *bus_out is the adapter number from the device
+ * node itself (minor of char major 89), or -1. */
+int ddcci_i2c_open(const char *path, int *err_out, int *bus_out);
 ddcci_status_t ddcci_transact(struct ddcci_display *d, const uint8_t *w, size_t wn,
                               uint8_t *r, size_t rcap, size_t read_n, size_t *rgot,
                               ddcci_kind kind);
@@ -196,6 +204,14 @@ int  ddcci_bus_from_connector(const char *drm_connector, char *short_name, size_
 
 /* Last "i2c-<number>" in s, or -1. */
 int  ddcci_i2c_number_in(const char *s);
+
+/* Adapter names that never have a monitor behind them: SMBus controllers,
+ * GPU power-management buses, touchpad/sensor controllers. */
+bool ddcci_adapter_name_ignorable(const char *name);
+/* pci_class is the "class" attribute of the adapter's nearest PCI ancestor
+ * ("0x030000"), or NULL/"" when there is none. Display controllers and
+ * docking stations can carry DDC; a bus with no PCI ancestor is allowed. */
+bool ddcci_pci_class_may_carry_ddc(const char *pci_class);
 
 /* ddc_bus is the "ddc" symlink. child_bus is an "i2c-*" entry in the
  * connector directory. Either may be -1; names may be NULL.
