@@ -32,9 +32,9 @@ extern "C" {
 #endif
 
 #define DDCCI_VERSION_MAJOR 0
-#define DDCCI_VERSION_MINOR 4
+#define DDCCI_VERSION_MINOR 5
 #define DDCCI_VERSION_PATCH 0
-#define DDCCI_VERSION_STRING "0.4.0"
+#define DDCCI_VERSION_STRING "0.5.0"
 
 /* 7-bit I2C slave addresses */
 #define DDCCI_ADDR_DDC 0x37u

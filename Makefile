@@ -29,7 +29,7 @@ ZSHCOMPDIR   ?= $(DATADIR)/zsh/site-functions
 FISHCOMPDIR  ?= $(DATADIR)/fish/vendor_completions.d
 DESTDIR      ?=
 
-VERSION := 0.4.0
+VERSION := 0.5.0
 SOMAJOR := 1
 
 CC      ?= gcc
