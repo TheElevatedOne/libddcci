@@ -1,6 +1,6 @@
 # libddcci
 
-![Static Badge](https://img.shields.io/badge/Vibecoded-Grok-black?style=for-the-badge&labelColor=%236F0E82) ![AUR Version](https://img.shields.io/aur/version/libddcci-git?style=for-the-badge&logo=archlinux)
+![Static Badge](https://img.shields.io/badge/Vibecoded-Grok-black?style=for-the-badge&labelColor=%236F0E82) ![AUR Version](https://img.shields.io/aur/version/libddcci-git?style=for-the-badge&logo=archlinux) ![AUR Version](https://img.shields.io/aur/version/libddcci-bin?style=for-the-badge&logo=archlinux)
 
 A small C library for **DDC/CI** (VESA MCCS) on Linux. It talks to a monitor's
 I2C slave `0x37` through `/dev/i2c-*`: discover displays, test whether DDC/CI
@@ -51,6 +51,15 @@ always expose EDID and almost never implement DDC/CI. External monitors on
 HDMI, DisplayPort, and USB-C usually do.
 
 ## Build and install
+
+On Arch Linux, install it from the AUR:
+
+| Package | Install | Builds from |
+| --- | --- | --- |
+| [`libddcci-bin`](https://aur.archlinux.org/packages/libddcci-bin) | `paru -S libddcci-bin` | Release tarball |
+| [`libddcci-git`](https://aur.archlinux.org/packages/libddcci-git) | `paru -S libddcci-git` | `main` branch |
+
+From source:
 
 ```sh
 make            # static lib, shared lib, ddcci-probe, libddcci.pc
