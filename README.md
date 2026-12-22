@@ -1,6 +1,6 @@
 # libddcci
 
-![Static Badge](https://img.shields.io/badge/Vibecoded-Grok-black?style=for-the-badge&labelColor=%236F0E82) ![AUR Version](https://img.shields.io/aur/version/libddcci-git?style=for-the-badge&logo=archlinux) ![AUR Version](https://img.shields.io/aur/version/libddcci-bin?style=for-the-badge&logo=archlinux)
+![Static Badge](https://img.shields.io/badge/CLAUDE-VIBECODED?style=for-the-badge&logo=claude&label=VIBECODED&labelColor=%23333333&color=%23de7356) ![AUR Version](https://img.shields.io/aur/version/libddcci-git?style=for-the-badge&logo=archlinux) ![AUR Version](https://img.shields.io/aur/version/libddcci-bin?style=for-the-badge&logo=archlinux)
 
 A small C library for **DDC/CI** (VESA MCCS) on Linux. It talks to a monitor's
 I2C slave `0x37` through `/dev/i2c-*`: discover displays, test whether DDC/CI
