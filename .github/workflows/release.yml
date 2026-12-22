@@ -1,0 +1,58 @@
+name: Release tarball
+
+# Manual only: Actions -> "Release tarball" -> Run workflow.
+# Builds the version declared in the Makefile from its tag and attaches
+# libddcci-<version>-linux-x86_64.tar.gz (laid out for /usr) to the release
+# of that version. It never creates a tag or a release: make those first.
+# TheElevatedOne/AUR-PKGBUILDs (libddcci-bin) follows the latest release, so
+# the tarball has to keep its name and layout.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  tarball:
+    name: Build (x86_64 Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(sed -n 's/^VERSION := //p' Makefile)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building libddcci $version"
+
+      - name: Check out the tag
+        run: |
+          git fetch --depth 1 origin "refs/tags/${{ steps.version.outputs.version }}:refs/tags/${{ steps.version.outputs.version }}"
+          git checkout --detach "${{ steps.version.outputs.version }}"
+          test "$(sed -n 's/^VERSION := //p' Makefile)" = "${{ steps.version.outputs.version }}"
+
+      - name: Build and test
+        run: |
+          make PREFIX=/usr
+          make PREFIX=/usr check
+
+      - name: Pack
+        run: |
+          name="libddcci-${{ steps.version.outputs.version }}-linux-x86_64"
+          make PREFIX=/usr DESTDIR="$PWD/dist/$name" install
+          install -Dm644 LICENSE README.md -t "dist/$name"
+          tar -C dist --owner=0 --group=0 -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256"
+          tar -tzf "$name.tar.gz"
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name="libddcci-${{ steps.version.outputs.version }}-linux-x86_64"
+          gh release upload "${{ steps.version.outputs.version }}" \
+            "dist/$name.tar.gz" "dist/$name.tar.gz.sha256" --clobber --repo "${{ github.repository }}"
